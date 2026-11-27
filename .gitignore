@@ -1,0 +1,6 @@
+# local session / secrets – never commit
+replay_session*.json
+tradier_config.json
+ict_sim_trades.db
+*.csv
+__pycache__/
