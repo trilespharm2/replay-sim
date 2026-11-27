@@ -1493,41 +1493,83 @@ def merge_into_csv(new_csv, target):
     return dict(rows_new=len(new), rows_total=len(both), overwritten=overlap, added=len(both) - old_n)
 
 
+def _dl_fetch(npx, instrument, d0, d1, side, tmpdir):
+    """Run dukascopy-node for one price side (bid/ask). Returns the CSV path, or None if cancelled."""
+    import subprocess
+    out = os.path.join(tmpdir, side)
+    os.makedirs(out, exist_ok=True)
+    args = [npx, "-y", "dukascopy-node", "-i", instrument, "-from", d0, "-to", d1, "-t", "m1", "-p", side,
+            "-f", "csv", "-v", "-dir", out, "-fn", "chunk", "-r", "3", "-re"]
+    if os.name == "nt":
+        args = ["cmd", "/c"] + args
+    _dl_log("$ " + " ".join(args[2 if os.name == "nt" else 0:]))
+    DL["proc"] = p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+    buf = b""
+    while True:
+        ch = p.stdout.read(256)
+        if not ch:
+            break
+        buf += ch
+        parts = re.split(rb"[\r\n]", buf)
+        buf = parts.pop()
+        for ln in parts:
+            _dl_log(ln.decode("utf-8", "ignore"))
+    _dl_log(buf.decode("utf-8", "ignore"))
+    rc = p.wait()
+    if DL["state"] == "cancelled":
+        return None
+    files = [os.path.join(out, f) for f in os.listdir(out) if f.endswith(".csv")]
+    if rc != 0 or not files:
+        tail = " ".join(DL["log"][-3:])
+        hint = " If it mentions a WAF/browser challenge, run once:  npx dukascopy-node --install-browser" if "waf" in tail.lower() or "browser" in tail.lower() else ""
+        raise ValueError(f"dukascopy-node failed (exit {rc}). {tail[:240]}{hint}")
+    return files[0]
+
+
+def make_mid_csv(bid_csv, ask_csv, out_csv):
+    """Mid bars = average of bid and ask bars at the same minute (o, h, l, c each averaged; volume = bid + ask)."""
+    b = pd.read_csv(bid_csv); a = pd.read_csv(ask_csv)
+    b.columns = [c.strip().lower() for c in b.columns]; a.columns = [c.strip().lower() for c in a.columns]
+    m = b.merge(a, on="timestamp", suffixes=("_b", "_a"))
+    if m.empty:
+        raise ValueError("Bid and ask downloads have no matching minutes – nothing to average.")
+    mid = pd.DataFrame({"timestamp": m["timestamp"]})
+    for c in ("open", "high", "low", "close"):
+        mid[c] = (m[c + "_b"] + m[c + "_a"]) / 2
+    mid["high"] = mid[["open", "high", "close"]].max(axis=1)      # keep every bar a valid OHLC
+    mid["low"] = mid[["open", "low", "close"]].min(axis=1)
+    if "volume_b" in m and "volume_a" in m:
+        mid["volume"] = m["volume_b"] + m["volume_a"]
+    mid.to_csv(out_csv, index=False)
+    dropped = max(len(b), len(a)) - len(mid)
+    if dropped:
+        _dl_log(f"Mid: {dropped:,} minutes had only a bid or only an ask bar and were skipped.")
+    return out_csv
+
+
 def dl_run(instrument, d0, d1, price, target):
-    import shutil, subprocess, tempfile
+    import shutil, tempfile
     try:
         npx = shutil.which("npx") or shutil.which("npx.cmd")
         if not npx:
             raise ValueError("Node.js (npx) not found. Install Node.js 20+ from nodejs.org, reopen PowerShell, then try again.")
         tmpdir = tempfile.mkdtemp(prefix="duka_")
-        args = [npx, "-y", "dukascopy-node", "-i", instrument, "-from", d0, "-to", d1, "-t", "m1", "-p", price,
-                "-f", "csv", "-v", "-dir", tmpdir, "-fn", "chunk", "-r", "3", "-re"]
-        if os.name == "nt":
-            args = ["cmd", "/c"] + args
-        _dl_log("$ " + " ".join(args[2 if os.name == "nt" else 0:]))
-        DL["proc"] = p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
-        buf = b""
-        while True:
-            ch = p.stdout.read(256)
-            if not ch:
-                break
-            buf += ch
-            parts = re.split(rb"[\r\n]", buf)
-            buf = parts.pop()
-            for ln in parts:
-                _dl_log(ln.decode("utf-8", "ignore"))
-        _dl_log(buf.decode("utf-8", "ignore"))
-        rc = p.wait()
-        if DL["state"] == "cancelled":
-            return
-        files = [os.path.join(tmpdir, f) for f in os.listdir(tmpdir) if f.endswith(".csv")]
-        if rc != 0 or not files:
-            tail = " ".join(DL["log"][-3:])
-            hint = " If it mentions a WAF/browser challenge, run once:  npx dukascopy-node --install-browser" if "waf" in tail.lower() or "browser" in tail.lower() else ""
-            raise ValueError(f"dukascopy-node failed (exit {rc}). {tail[:240]}{hint}")
+        if price == "mid":
+            _dl_log("Mid price: downloading bid, then ask, then averaging them.")
+            bid = _dl_fetch(npx, instrument, d0, d1, "bid", tmpdir)
+            if bid is None:
+                return
+            ask = _dl_fetch(npx, instrument, d0, d1, "ask", tmpdir)
+            if ask is None:
+                return
+            src = make_mid_csv(bid, ask, os.path.join(tmpdir, "mid.csv"))
+        else:
+            src = _dl_fetch(npx, instrument, d0, d1, price, tmpdir)
+            if src is None:
+                return
         DL["state"] = "merging"
         _dl_log(f"Merging into {target} …")
-        res = merge_into_csv(files[0], target)
+        res = merge_into_csv(src, target)
         DL.update(res, state="done", msg=f"Saved {os.path.basename(target)}: {res['rows_new']:,} bars downloaded, "
                                          f"{res['overwritten']:,} existing time points rewritten, {res['added']:,} new · {res['rows_total']:,} total.")
         _dl_log(DL["msg"])
@@ -1546,7 +1588,7 @@ def dl_start(b):
     d0, d1 = b.get("from"), b.get("to") or "now"
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", d0 or "") or not (d1 == "now" or re.match(r"^\d{4}-\d{2}-\d{2}$", d1)):
         raise ValueError("Dates must be YYYY-MM-DD.")
-    price = "ask" if b.get("price") == "ask" else "bid"
+    price = b.get("price") if b.get("price") in ("bid", "ask", "mid") else "mid"
     target = (b.get("target") or "").strip().strip('"')
     if not target:
         base = os.path.dirname(APP["csv"]) if APP.get("csv") else os.getcwd()
@@ -1554,7 +1596,7 @@ def dl_start(b):
     target = os.path.abspath(os.path.expanduser(target))
     if not target.lower().endswith(".csv"):
         raise ValueError("Target must be a .csv file.")
-    m = re.match(r"^([a-z0-9]+)-m1-(bid|ask)", os.path.basename(target).lower())
+    m = re.match(r"^([a-z0-9]+)-m1-(bid|ask|mid)", os.path.basename(target).lower())
     if m and (m.group(1) != inst or m.group(2) != price):     # never mix symbols (or bid/ask) in one file
         raise ValueError(f"{os.path.basename(target)} holds {m.group(1)} {m.group(2)} data – choose another file for {inst} {price} "
                          f"(e.g. {inst}-m1-{price}.csv).")
@@ -1595,7 +1637,7 @@ def data_files():
             p = os.path.join(d_, f)
             if not f.lower().endswith(".csv") or "trade" in f.lower() or "stats" in f.lower() or os.path.getsize(p) < 50_000:
                 continue
-            m = re.match(r"^([a-z0-9]+)-m1-(bid|ask)", f.lower())
+            m = re.match(r"^([a-z0-9]+)-m1-(bid|ask|mid)", f.lower())
             a, b = _edge_ts(p)
             out.append(dict(path=os.path.abspath(p), name=f, symbol=(m.group(1) if m else os.path.splitext(f)[0]).upper(),
                             price=m.group(2) if m else "", mb=round(os.path.getsize(p) / 1e6, 1), first=a, last=b,
@@ -2211,7 +2253,7 @@ th{background:var(--panel);color:var(--mut);font-weight:400}
 <div id="dlModal" class="modal hidden"><div class="box" style="width:620px">
   <h2>📥 Download 1-minute data (Dukascopy)</h2>
   <div class="k" style="margin-bottom:8px">Runs <code>npx dukascopy-node</code> on this computer (needs Node.js 20+) and merges the bars into the CSV below. Time points that already exist are <b>rewritten</b> with the new data; everything else is kept.</div>
-  <div class="row"><label>Instrument</label><input id="dlInst" list="dlSyms" placeholder="usa500idxusd or e.g. nasdaq 100"><datalist id="dlSyms"></datalist><label style="width:auto">Price</label><select id="dlPrice" style="flex:0 0 80px"><option>bid</option><option>ask</option></select></div>
+  <div class="row"><label>Instrument</label><input id="dlInst" list="dlSyms" placeholder="usa500idxusd or e.g. nasdaq 100"><datalist id="dlSyms"></datalist><label style="width:auto">Price</label><select id="dlPrice" style="flex:0 0 80px" title="mid = average of bid and ask (Dukascopy serves only bid/ask, so both are downloaded)"><option>mid</option><option>bid</option><option>ask</option></select></div>
   <div class="row"><label>From</label><input id="dlFrom" type="date"><label style="width:auto">To</label><input id="dlTo" type="date"></div>
   <div class="row"><label>Save to</label><input id="dlTarget" placeholder="CSV path (blank = <instrument>-m1-bid.csv next to the current file)"></div>
   <div class="row"><label class="k" style="width:auto"><input type="checkbox" id="dlAuto" checked> Load into the simulator when finished</label></div>
@@ -3894,7 +3936,7 @@ function dlOpen() {
   const nextDay = fmtT(META.last + 86400).slice(0, 10);
   if (!$('#dlFrom').value) $('#dlFrom').value = nextDay;
   if (!$('#dlTo').value) $('#dlTo').value = new Date().toISOString().slice(0, 10);
-  if (!$('#dlTarget').value) $('#dlTarget').value = META.csv_path || '';
+  if (!$('#dlTarget').value) dlAutoTarget();          // file name follows instrument + price (e.g. …-m1-mid.csv)
   dlPoll();
 }
 async function dlPoll() {
@@ -3918,7 +3960,7 @@ async function dlLoad() {
 $('#bData').onclick = dlOpen;
 function dlAutoTarget() {             // a different instrument/price -> its own file in the same folder
   const inst = $('#dlInst').value = dlResolve($('#dlInst').value), pr = $('#dlPrice').value, cur = META.csv_path || '';
-  const m = (META.csv || '').toLowerCase().match(/^([a-z0-9]+)-m1-(bid|ask)/);
+  const m = (META.csv || '').toLowerCase().match(/^([a-z0-9]+)-m1-(bid|ask|mid)/);
   const dir = cur.replace(/[\\/][^\\/]*$/, ''), sep = cur.includes('\\') ? '\\' : '/';
   $('#dlTarget').value = m && m[1] === inst && m[2] === pr ? cur : `${dir}${sep}${inst}-m1-${pr}.csv`;
 }
