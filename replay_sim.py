@@ -2211,7 +2211,7 @@ th{background:var(--panel);color:var(--mut);font-weight:400}
 <div id="dlModal" class="modal hidden"><div class="box" style="width:620px">
   <h2>📥 Download 1-minute data (Dukascopy)</h2>
   <div class="k" style="margin-bottom:8px">Runs <code>npx dukascopy-node</code> on this computer (needs Node.js 20+) and merges the bars into the CSV below. Time points that already exist are <b>rewritten</b> with the new data; everything else is kept.</div>
-  <div class="row"><label>Instrument</label><input id="dlInst" placeholder="usa500idxusd"><label style="width:auto">Price</label><select id="dlPrice" style="flex:0 0 80px"><option>bid</option><option>ask</option></select></div>
+  <div class="row"><label>Instrument</label><input id="dlInst" list="dlSyms" placeholder="usa500idxusd or e.g. nasdaq 100"><datalist id="dlSyms"></datalist><label style="width:auto">Price</label><select id="dlPrice" style="flex:0 0 80px"><option>bid</option><option>ask</option></select></div>
   <div class="row"><label>From</label><input id="dlFrom" type="date"><label style="width:auto">To</label><input id="dlTo" type="date"></div>
   <div class="row"><label>Save to</label><input id="dlTarget" placeholder="CSV path (blank = <instrument>-m1-bid.csv next to the current file)"></div>
   <div class="row"><label class="k" style="width:auto"><input type="checkbox" id="dlAuto" checked> Load into the simulator when finished</label></div>
@@ -3862,6 +3862,31 @@ $('#lvBack').onclick = lvClose;
 
 // ---------------------------------------------------------------- 📥 Dukascopy data download
 let dlTimer = null;
+// 15 common ICT instruments: [Dukascopy code, label, other names people type]
+const DL_SYMS = [
+  ['usatechidxusd', 'Nasdaq 100 (NQ)', 'nasdaq nasdaq100 nq us100 nas100 ustec'],
+  ['usa500idxusd', 'S&P 500 (ES)', 'sp500 sandp500 spx es us500 spx500'],
+  ['usa30idxusd', 'Dow Jones (YM)', 'dow dowjones ym us30 dji'],
+  ['ussc2000idxusd', 'Russell 2000 (RTY)', 'russell russell2000 rty us2000'],
+  ['deuidxeur', 'DAX 40', 'dax dax40 ger40 de40'],
+  ['gbridxgbp', 'FTSE 100', 'ftse ftse100 uk100'],
+  ['dollaridxusd', 'US Dollar Index (DXY)', 'dxy dollar dollarindex usdx'],
+  ['eurusd', 'EUR/USD', 'eu fiber euro'],
+  ['gbpusd', 'GBP/USD', 'gu cable pound'],
+  ['usdjpy', 'USD/JPY', 'uj yen'],
+  ['audusd', 'AUD/USD', 'au aussie'],
+  ['xauusd', 'Gold (XAU/USD)', 'gold xau gc'],
+  ['xagusd', 'Silver (XAG/USD)', 'silver xag si'],
+  ['lightcmdusd', 'WTI Crude Oil (CL)', 'oil crude wti cl usoil'],
+  ['btcusd', 'Bitcoin (BTC/USD)', 'bitcoin btc'],
+];
+$('#dlSyms').innerHTML = DL_SYMS.map(([c, l]) => `<option value="${c}">${l}</option>`).join('');
+function dlResolve(v) {               // "Nasdaq 100", "NQ", "gold" -> Dukascopy code; unknown text is passed through
+  const k = (v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  for (const [c, l, al] of DL_SYMS)
+    if (k === c || k === l.toLowerCase().replace(/[^a-z0-9]/g, '') || al.split(' ').includes(k)) return c;
+  return k;
+}
 function dlOpen() {
   const m = $('#dlModal'); m.classList.remove('hidden');
   const inst = (META.csv.match(/^([a-z0-9]+)-m1/i) || [])[1] || 'usa500idxusd';
@@ -3892,7 +3917,7 @@ async function dlLoad() {
 }
 $('#bData').onclick = dlOpen;
 function dlAutoTarget() {             // a different instrument/price -> its own file in the same folder
-  const inst = $('#dlInst').value.trim().toLowerCase(), pr = $('#dlPrice').value, cur = META.csv_path || '';
+  const inst = $('#dlInst').value = dlResolve($('#dlInst').value), pr = $('#dlPrice').value, cur = META.csv_path || '';
   const m = (META.csv || '').toLowerCase().match(/^([a-z0-9]+)-m1-(bid|ask)/);
   const dir = cur.replace(/[\\/][^\\/]*$/, ''), sep = cur.includes('\\') ? '\\' : '/';
   $('#dlTarget').value = m && m[1] === inst && m[2] === pr ? cur : `${dir}${sep}${inst}-m1-${pr}.csv`;
@@ -3901,7 +3926,8 @@ $('#dlInst').addEventListener('change', dlAutoTarget); $('#dlPrice').addEventLis
 $('#dlClose').onclick = () => { $('#dlModal').classList.add('hidden'); clearTimeout(dlTimer); };
 $('#dlGo').onclick = async () => {
   try {
-    const r = await api('/api/data/fetch', {instrument: $('#dlInst').value.trim(), from: $('#dlFrom').value, to: $('#dlTo').value,
+    if (dlResolve($('#dlInst').value) !== $('#dlInst').value) dlAutoTarget();   // typed a name like "nasdaq 100" without leaving the box
+    const r = await api('/api/data/fetch', {instrument: dlResolve($('#dlInst').value), from: $('#dlFrom').value, to: $('#dlTo').value,
       price: $('#dlPrice').value, target: $('#dlTarget').value.trim()});
     $('#dlTarget').value = r.target; dlPoll.loaded = false; dlPoll();
   } catch (e) {}
