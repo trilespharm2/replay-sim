@@ -12,6 +12,7 @@ import argparse
 import csv
 import io
 import json
+import re
 import math
 import os
 import sys
@@ -273,7 +274,7 @@ class Engine:
     # ---------- persistence
     def to_json(self):
         keep = ("start_balance", "balance", "spread", "commission", "pv", "T", "head", "orders", "positions", "trades",
-                "events", "equity", "next_id", "drawings", "ui")
+                "events", "equity", "next_id", "drawings", "ui", "csv")
         return {k: getattr(self, k) for k in keep}
 
     @classmethod
@@ -1444,6 +1445,175 @@ def tr_bars(symbol, interval="5min", days=5):
     return out
 
 
+# ============================================================ Dukascopy 1-minute downloader (uses the dukascopy-node CLI)
+DL = dict(state="idle", log=[], proc=None, target=None, msg="", rows_new=0, rows_total=0, overwritten=0)
+
+
+def _dl_log(line):
+    line = line.strip()
+    if line:
+        DL["log"].append(line[:300])
+        del DL["log"][:-40]
+
+
+def merge_into_csv(new_csv, target):
+    """Merge new 1m bars into target CSV. Rows whose timestamp already exists are replaced by the new ones."""
+    def to_ms(col):                                # store every timestamp as epoch milliseconds (UTC)
+        v = col.astype("int64")
+        x = int(v.iloc[0]) if len(v) else 0
+        return v // 10 ** 6 if x > 1e17 else v // 1000 if x > 1e14 else v if x > 1e11 else v * 1000
+    new = pd.read_csv(new_csv)
+    new.columns = [c.strip().lower() for c in new.columns]
+    if "timestamp" not in new.columns or new.empty:
+        raise ValueError("Download produced no data (market closed for those dates, or wrong instrument).")
+    new["timestamp"] = to_ms(new["timestamp"])
+    old_n, overlap = 0, 0
+    if os.path.exists(target):
+        old = pd.read_csv(target)
+        old.columns = [c.strip().lower() for c in old.columns]
+        if "timestamp" not in old.columns:
+            raise ValueError(f"{os.path.basename(target)} has no 'timestamp' column – pick another target file.")
+        if not np.issubdtype(old["timestamp"].dtype, np.number):
+            raise ValueError("Target CSV uses text dates; choose a new target file for Dukascopy data.")
+        old["timestamp"] = to_ms(old["timestamp"])
+        if {"close"} <= set(old.columns) and len(old) and len(new):          # price-level sanity check: a different symbol?
+            a_, b_ = float(old["close"].iloc[-1]), float(new["close"].iloc[0])
+            if a_ > 0 and b_ > 0 and max(a_, b_) / min(a_, b_) > 1.5:
+                raise ValueError(f"New prices (~{b_:g}) don't match the file's prices (~{a_:g}) – looks like a different symbol. Nothing was changed.")
+        old_n = len(old)
+        overlap = int(old["timestamp"].isin(new["timestamp"]).sum())
+        allc = list(dict.fromkeys(list(old.columns) + list(new.columns)))
+        both = pd.concat([old.reindex(columns=allc), new.reindex(columns=allc)], ignore_index=True)
+    else:
+        both = new
+    both = both.drop_duplicates("timestamp", keep="last").sort_values("timestamp")   # new rows overwrite existing time points
+    tmp = target + ".tmp"
+    both.to_csv(tmp, index=False)
+    os.replace(tmp, target)
+    return dict(rows_new=len(new), rows_total=len(both), overwritten=overlap, added=len(both) - old_n)
+
+
+def dl_run(instrument, d0, d1, price, target):
+    import shutil, subprocess, tempfile
+    try:
+        npx = shutil.which("npx") or shutil.which("npx.cmd")
+        if not npx:
+            raise ValueError("Node.js (npx) not found. Install Node.js 20+ from nodejs.org, reopen PowerShell, then try again.")
+        tmpdir = tempfile.mkdtemp(prefix="duka_")
+        args = [npx, "-y", "dukascopy-node", "-i", instrument, "-from", d0, "-to", d1, "-t", "m1", "-p", price,
+                "-f", "csv", "-v", "-dir", tmpdir, "-fn", "chunk", "-r", "3", "-re"]
+        if os.name == "nt":
+            args = ["cmd", "/c"] + args
+        _dl_log("$ " + " ".join(args[2 if os.name == "nt" else 0:]))
+        DL["proc"] = p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+        buf = b""
+        while True:
+            ch = p.stdout.read(256)
+            if not ch:
+                break
+            buf += ch
+            parts = re.split(rb"[\r\n]", buf)
+            buf = parts.pop()
+            for ln in parts:
+                _dl_log(ln.decode("utf-8", "ignore"))
+        _dl_log(buf.decode("utf-8", "ignore"))
+        rc = p.wait()
+        if DL["state"] == "cancelled":
+            return
+        files = [os.path.join(tmpdir, f) for f in os.listdir(tmpdir) if f.endswith(".csv")]
+        if rc != 0 or not files:
+            tail = " ".join(DL["log"][-3:])
+            hint = " If it mentions a WAF/browser challenge, run once:  npx dukascopy-node --install-browser" if "waf" in tail.lower() or "browser" in tail.lower() else ""
+            raise ValueError(f"dukascopy-node failed (exit {rc}). {tail[:240]}{hint}")
+        DL["state"] = "merging"
+        _dl_log(f"Merging into {target} …")
+        res = merge_into_csv(files[0], target)
+        DL.update(res, state="done", msg=f"Saved {os.path.basename(target)}: {res['rows_new']:,} bars downloaded, "
+                                         f"{res['overwritten']:,} existing time points rewritten, {res['added']:,} new · {res['rows_total']:,} total.")
+        _dl_log(DL["msg"])
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    except Exception as ex:
+        DL.update(state="error", msg=str(ex))
+        _dl_log("ERROR: " + str(ex))
+    finally:
+        DL["proc"] = None
+
+
+def dl_start(b):
+    if DL["state"] in ("running", "merging"):
+        raise ValueError("A download is already running.")
+    inst = re.sub(r"[^a-z0-9]", "", (b.get("instrument") or "usa500idxusd").lower())
+    d0, d1 = b.get("from"), b.get("to") or "now"
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", d0 or "") or not (d1 == "now" or re.match(r"^\d{4}-\d{2}-\d{2}$", d1)):
+        raise ValueError("Dates must be YYYY-MM-DD.")
+    price = "ask" if b.get("price") == "ask" else "bid"
+    target = (b.get("target") or "").strip().strip('"')
+    if not target:
+        base = os.path.dirname(APP["csv"]) if APP.get("csv") else os.getcwd()
+        target = os.path.join(base, f"{inst}-m1-{price}.csv")
+    target = os.path.abspath(os.path.expanduser(target))
+    if not target.lower().endswith(".csv"):
+        raise ValueError("Target must be a .csv file.")
+    m = re.match(r"^([a-z0-9]+)-m1-(bid|ask)", os.path.basename(target).lower())
+    if m and (m.group(1) != inst or m.group(2) != price):     # never mix symbols (or bid/ask) in one file
+        raise ValueError(f"{os.path.basename(target)} holds {m.group(1)} {m.group(2)} data – choose another file for {inst} {price} "
+                         f"(e.g. {inst}-m1-{price}.csv).")
+    DL.update(state="running", log=[], target=target, msg="", rows_new=0, rows_total=0, overwritten=0)
+    threading.Thread(target=dl_run, args=(inst, d0, d1, price, target), daemon=True).start()
+    return dict(ok=True, target=target)
+
+
+def _edge_ts(path):
+    """First/last timestamp of a CSV without reading it all (ET wall clock seconds, or None)."""
+    def conv(cell):
+        try:
+            v = float(cell)
+        except ValueError:
+            return None
+        ms = v / 1e6 if v > 1e17 else v / 1e3 if v > 1e14 else v if v > 1e11 else v * 1000
+        return int(pd.Timestamp(int(ms), unit="ms", tz="UTC").tz_convert(ET).tz_localize(None).value // 10 ** 9)
+    try:
+        with open(path, "rb") as f:
+            f.readline()
+            first = f.readline().decode("utf-8", "ignore").split(",")[0]
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 4096))
+            last = [x for x in f.read().decode("utf-8", "ignore").splitlines() if x.strip()][-1].split(",")[0]
+        return conv(first), conv(last)
+    except Exception:
+        return None, None
+
+
+def data_files():
+    dirs = []
+    for d_ in (os.path.dirname(os.path.abspath(APP["csv"])) if APP.get("csv") else None, HERE, os.getcwd()):
+        if d_ and d_ not in dirs and os.path.isdir(d_):
+            dirs.append(d_)
+    out = []
+    for d_ in dirs:
+        for f in sorted(os.listdir(d_)):
+            p = os.path.join(d_, f)
+            if not f.lower().endswith(".csv") or "trade" in f.lower() or "stats" in f.lower() or os.path.getsize(p) < 50_000:
+                continue
+            m = re.match(r"^([a-z0-9]+)-m1-(bid|ask)", f.lower())
+            a, b = _edge_ts(p)
+            out.append(dict(path=os.path.abspath(p), name=f, symbol=(m.group(1) if m else os.path.splitext(f)[0]).upper(),
+                            price=m.group(2) if m else "", mb=round(os.path.getsize(p) / 1e6, 1), first=a, last=b,
+                            current=os.path.abspath(p) == os.path.abspath(APP.get("csv") or "")))
+    return out
+
+
+def dl_reload(path):
+    path = os.path.abspath(path or DL.get("target") or "")
+    if not os.path.exists(path):
+        raise ValueError("File not found: " + path)
+    d = Data(load_csv(path))
+    APP["data"], APP["csv"] = d, path
+    if APP.get("eng"):
+        APP["eng"].d = d                     # keep the running session; it now reads the refreshed data
+    return dict(ok=True, bars=d.n, first=int(d.t[0]), last=int(d.t[-1]), csv=os.path.basename(path))
+
+
 # ============================================================ HTTP server
 APP = dict(data=None, eng=None, csv=None)
 
@@ -1494,10 +1664,10 @@ class H(BaseHTTPRequestHandler):
                 if os.path.exists(SESSION_FILE):
                     try:
                         js = json.load(open(SESSION_FILE))
-                        saved = dict(T=js["T"], balance=js["balance"], trades=len(js["trades"]))
+                        saved = dict(T=js["T"], balance=js["balance"], trades=len(js["trades"]), csv=os.path.basename(js.get("csv") or APP["csv"]))
                     except Exception:
                         saved = None
-                return self._send(200, dict(first=int(d.t[0]), last=int(d.t[-1]), tfs=list(TFS), csv=os.path.basename(APP["csv"]),
+                return self._send(200, dict(first=int(d.t[0]), last=int(d.t[-1]), tfs=list(TFS), csv=os.path.basename(APP["csv"]), csv_path=os.path.abspath(APP["csv"]),
                                             bars=d.n, saved=saved, active=e is not None, dec=d.dec,
                                             default_start=int(d.t[min(d.n - 1, int(np.searchsorted(d.t, d.t[0] + 45 * 86400)))])))
             if u.path == "/api/bars":
@@ -1527,6 +1697,10 @@ class H(BaseHTTPRequestHandler):
                         w.writerow(["insight", "", i.replace("**", "")])
                     body = buf.getvalue().encode()
                 return self._send(200, body, "text/csv", {"Content-Disposition": f'attachment; filename="{what}"'})
+            if u.path == "/api/data/files":
+                return self._send(200, dict(files=data_files()))
+            if u.path == "/api/data/status":
+                return self._send(200, {k: DL[k] for k in ("state", "log", "target", "msg", "rows_new", "rows_total", "overwritten")})
             if u.path == "/api/tr/status":
                 return self._send(200, dict(connected=bool(TR["token"]), account=TR["account"], accounts=TR["accounts"] or ([TR["account"]] if TR["account"] else []),
                                             sandbox="sandbox" in TR["base"], realtime=bool(TR.get("data_token"))))
@@ -1555,13 +1729,31 @@ class H(BaseHTTPRequestHandler):
         try:
             if u.path == "/api/start":
                 if b.get("resume") and os.path.exists(SESSION_FILE):
-                    APP["eng"] = Engine.from_json(d, json.load(open(SESSION_FILE)))
+                    js = json.load(open(SESSION_FILE))
+                    if js.get("csv") and os.path.exists(js["csv"]) and os.path.abspath(js["csv"]) != os.path.abspath(APP["csv"]):
+                        dl_reload(js["csv"])                    # resume on the symbol the session was using
+                        d = APP["data"]
+                    APP["eng"] = Engine.from_json(d, js)
+                    APP["eng"].csv = os.path.abspath(APP["csv"])
                 else:
+                    if b.get("csv") and os.path.abspath(b["csv"]) != os.path.abspath(APP["csv"]):
+                        dl_reload(b["csv"])                     # user picked another symbol / data file
+                        d = APP["data"]
                     T = int(b["T"])
                     T = max(T, int(d.t[0]) + 60)
                     APP["eng"] = Engine(d, b.get("balance", 100000), b.get("spread", 0), b.get("commission", 0), b.get("pv", 1), T)
+                    APP["eng"].csv = os.path.abspath(APP["csv"])
                     APP["eng"].save()
                 return self._send(200, dict(ok=True, state=APP["eng"].state(), drawings=APP["eng"].drawings, ui=APP["eng"].ui))
+            if u.path == "/api/data/fetch":
+                return self._send(200, dl_start(b))
+            if u.path == "/api/data/cancel":
+                if DL.get("proc"):
+                    DL["state"] = "cancelled"
+                    DL["proc"].kill()
+                return self._send(200, dict(ok=True))
+            if u.path == "/api/data/reload":
+                return self._send(200, dl_reload(b.get("path")))
             if u.path == "/api/tr/connect":
                 return self._send(200, tr_connect(b.get("token") or TR["token"] or "", b.get("account"), b.get("data_token")))
             if u.path == "/api/tr/disconnect":
@@ -1864,6 +2056,7 @@ th{background:var(--panel);color:var(--mut);font-weight:400}
   <button id="bTheme" title="Light / dark mode">☀</button>
   <button id="bSettings">⚙ Chart</button>
   <span class="sep"></span>
+  <button id="bData" title="Download new 1-minute data from Dukascopy and save it to CSV">📥 Data</button>
   <button id="bLiveTr" title="Live trading on the Tradier sandbox (paper money)">📡 Tradier</button>
   <button id="bInsight" title="Evaluate a trade idea">💡 Insight</button>
   <button id="bFinal" class="on">🏁 Finalize</button>
@@ -1927,6 +2120,8 @@ th{background:var(--panel);color:var(--mut);font-weight:400}
 <div id="startModal" class="modal"><div class="box">
   <h2>Start replay session</h2>
   <div id="dataInfo" style="color:var(--mut);margin-bottom:8px"></div>
+  <div class="row"><label>Symbol</label><select id="sFile" title="1-minute CSV files found next to your data / the script"></select></div>
+  <div class="row"><label>Timeframe</label><select id="sTf"></select><span class="k" style="flex:1">main chart (others keep theirs)</span></div>
   <div class="row"><label>Start (ET)</label><input id="sDate" type="datetime-local"></div>
   <div class="row"><label>Balance $</label><input id="sBal" type="number" value="100000"></div>
   <div class="row"><label>Spread pts</label><input id="sSpread" type="number" step="0.1" value="0.4"><label>$ / point</label><input id="sPv" type="number" step="0.1" value="1"></div>
@@ -2013,6 +2208,17 @@ th{background:var(--panel);color:var(--mut);font-weight:400}
   <button id="ocDown" class="oaLink">▾ lower strikes</button>
   <div class="k">Click an <b>ask</b> to buy or a <b>bid</b> to sell – it fills the matching leg of the strategy (or adds a leg in Custom).</div>
 </div></div>
+<div id="dlModal" class="modal hidden"><div class="box" style="width:620px">
+  <h2>📥 Download 1-minute data (Dukascopy)</h2>
+  <div class="k" style="margin-bottom:8px">Runs <code>npx dukascopy-node</code> on this computer (needs Node.js 20+) and merges the bars into the CSV below. Time points that already exist are <b>rewritten</b> with the new data; everything else is kept.</div>
+  <div class="row"><label>Instrument</label><input id="dlInst" placeholder="usa500idxusd"><label style="width:auto">Price</label><select id="dlPrice" style="flex:0 0 80px"><option>bid</option><option>ask</option></select></div>
+  <div class="row"><label>From</label><input id="dlFrom" type="date"><label style="width:auto">To</label><input id="dlTo" type="date"></div>
+  <div class="row"><label>Save to</label><input id="dlTarget" placeholder="CSV path (blank = <instrument>-m1-bid.csv next to the current file)"></div>
+  <div class="row"><label class="k" style="width:auto"><input type="checkbox" id="dlAuto" checked> Load into the simulator when finished</label></div>
+  <div class="row"><span id="dlState" class="k" style="flex:1"></span><button id="dlStop" class="hidden">Stop</button><button id="dlLoad" class="hidden">Load now</button><button id="dlClose">Close</button><button class="on" id="dlGo">Download</button></div>
+  <pre id="dlLog" style="height:180px;overflow:auto;background:var(--panel2);border:1px solid var(--line);border-radius:4px;padding:6px;font-size:11px;white-space:pre-wrap;margin:6px 0 0"></pre>
+  <div class="k">Examples: usa500idxusd (S&amp;P 500), usatechidxusd (Nasdaq 100), usa30idxusd (Dow), xauusd (gold), eurusd. Times are saved in UTC (epoch ms) – the simulator converts to ET.</div>
+</div></div>
 <div id="lvKeyModal" class="modal hidden"><div class="box">
   <h2>Connect Tradier sandbox</h2>
   <div class="k" style="margin-bottom:8px">Paste your <b>sandbox</b> access token (Tradier → API Access → Sandbox). It is saved only on this computer in tradier_config.json next to the script and never shown in the browser again. Orders go to the paper-trading sandbox, not a real account.</div>
@@ -2045,7 +2251,7 @@ setInterval(() => { const c = new AbortController(), t = setTimeout(() => c.abor
   fetch('/api/ping', {cache: 'no-store', signal: c.signal}).then(r => setOffline(!r.ok)).catch(() => setOffline(true)).finally(() => clearTimeout(t)); }, 4000);
 const toast = (m, ms = 2600) => { const t = $('#toast'); t.textContent = m; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', ms); };
 const ls = (k, v) => { try { if (v === undefined) return JSON.parse(localStorage.getItem('rs_' + k)); localStorage.setItem('rs_' + k, JSON.stringify(v)); } catch (e) { return null; } };
-let SESS = ls('sess') || 'eth', SYMBOL = 'US500';
+let SESS = ls('sess') || 'eth', SYMBOL = 'US500', START_FILES = [];
 const fmtT = s => { const d = new Date(s * 1000); return d.toISOString().slice(0, 16).replace('T', ' '); };
 let HT = 6;     // hit-test tolerance in px (bigger on touch screens)
 const MOBILE = () => innerWidth <= 820;
@@ -3654,6 +3860,55 @@ $('#lvDisc').onclick = async () => { await api('/api/tr/disconnect', {}); await 
 $('#bLiveTr').onclick = () => lvOpen().catch(e => toast(e.message, 5000));
 $('#lvBack').onclick = lvClose;
 
+// ---------------------------------------------------------------- 📥 Dukascopy data download
+let dlTimer = null;
+function dlOpen() {
+  const m = $('#dlModal'); m.classList.remove('hidden');
+  const inst = (META.csv.match(/^([a-z0-9]+)-m1/i) || [])[1] || 'usa500idxusd';
+  if (!$('#dlInst').value) $('#dlInst').value = inst.toLowerCase();
+  const nextDay = fmtT(META.last + 86400).slice(0, 10);
+  if (!$('#dlFrom').value) $('#dlFrom').value = nextDay;
+  if (!$('#dlTo').value) $('#dlTo').value = new Date().toISOString().slice(0, 10);
+  if (!$('#dlTarget').value) $('#dlTarget').value = META.csv_path || '';
+  dlPoll();
+}
+async function dlPoll() {
+  const s = await api('/api/data/status').catch(() => null); if (!s) return;
+  $('#dlLog').textContent = s.log.join('\n'); $('#dlLog').scrollTop = 1e9;
+  $('#dlState').textContent = {idle: '', running: '⏳ downloading…', merging: '⏳ merging…', done: '✅ ' + s.msg, error: '⚠ ' + s.msg, cancelled: 'cancelled'}[s.state] || s.state;
+  $('#dlState').style.color = s.state === 'error' ? 'var(--dn)' : s.state === 'done' ? 'var(--up)' : 'var(--mut)';
+  $('#dlGo').disabled = s.state === 'running' || s.state === 'merging';
+  $('#dlStop').classList.toggle('hidden', !(s.state === 'running'));
+  $('#dlLoad').classList.toggle('hidden', s.state !== 'done');
+  clearTimeout(dlTimer);
+  if (s.state === 'running' || s.state === 'merging') dlTimer = setTimeout(dlPoll, 1000);
+  else if (s.state === 'done' && $('#dlAuto').checked && !dlPoll.loaded) { dlPoll.loaded = true; dlLoad(); }
+}
+async function dlLoad() {
+  const r = await api('/api/data/reload', {path: $('#dlTarget').value || ''}, 120000);
+  META = await api('/api/meta');
+  toast(`Loaded ${r.csv}: ${r.bars.toLocaleString()} bars to ${fmtT(r.last)} ET`, 5000);
+  if (S) for (const c of charts) { c.noMore = false; await loadChart(c); }
+}
+$('#bData').onclick = dlOpen;
+function dlAutoTarget() {             // a different instrument/price -> its own file in the same folder
+  const inst = $('#dlInst').value.trim().toLowerCase(), pr = $('#dlPrice').value, cur = META.csv_path || '';
+  const m = (META.csv || '').toLowerCase().match(/^([a-z0-9]+)-m1-(bid|ask)/);
+  const dir = cur.replace(/[\\/][^\\/]*$/, ''), sep = cur.includes('\\') ? '\\' : '/';
+  $('#dlTarget').value = m && m[1] === inst && m[2] === pr ? cur : `${dir}${sep}${inst}-m1-${pr}.csv`;
+}
+$('#dlInst').addEventListener('change', dlAutoTarget); $('#dlPrice').addEventListener('change', dlAutoTarget);
+$('#dlClose').onclick = () => { $('#dlModal').classList.add('hidden'); clearTimeout(dlTimer); };
+$('#dlGo').onclick = async () => {
+  try {
+    const r = await api('/api/data/fetch', {instrument: $('#dlInst').value.trim(), from: $('#dlFrom').value, to: $('#dlTo').value,
+      price: $('#dlPrice').value, target: $('#dlTarget').value.trim()});
+    $('#dlTarget').value = r.target; dlPoll.loaded = false; dlPoll();
+  } catch (e) {}
+};
+$('#dlStop').onclick = async () => { await api('/api/data/cancel', {}); dlPoll(); };
+$('#dlLoad').onclick = dlLoad;
+
 // ---------------------------------------------------------------- results
 $('#bFinal').onclick = async () => {
   const closeAll = S && (S.positions.length || S.orders.length) ? confirm('Close open positions and cancel pending orders at the current price before finalizing?') : false;
@@ -3704,20 +3959,34 @@ async function init() {
   initToolbarIcons(); syncSess();
   $('#dataInfo').textContent = `${META.csv}: ${META.bars.toLocaleString()} 1-minute bars, ${fmtT(META.first)} → ${fmtT(META.last)} ET`;
   const ds = $('#sDate'); ds.value = fmtT(META.default_start).slice(0, 10) + 'T02:00'; ds.min = fmtT(META.first).replace(' ', 'T'); ds.max = fmtT(META.last).replace(' ', 'T');
-  if (META.saved) { const b = $('#sResume'); b.classList.remove('hidden'); b.textContent = `Resume saved session (${fmtT(META.saved.T)}, ${money(META.saved.balance)}, ${META.saved.trades} trades)`; }
+  if (META.saved) { const b = $('#sResume'); b.classList.remove('hidden'); b.textContent = `Resume saved session – ${META.saved.csv ? META.saved.csv.split(/[-_.]/)[0].toUpperCase() + ', ' : ''}${fmtT(META.saved.T)}, ${money(META.saved.balance)}, ${META.saved.trades} trades`; }
+  $('#sTf').innerHTML = Object.keys(TFMIN).map(t => `<option>${t}</option>`).join('');
+  $('#sTf').value = ((ls('charts') || [])[0] || {}).tf || '15m';
+  try {
+    const fl = (await api('/api/data/files')).files; START_FILES = fl;
+    $('#sFile').innerHTML = fl.map((f, i) => `<option value="${i}" ${f.current ? 'selected' : ''}>${f.symbol}${f.price ? ' ' + f.price : ''} · ${f.first ? fmtT(f.first).slice(0, 10) : '?'} → ${f.last ? fmtT(f.last).slice(0, 10) : '?'} · ${f.name}</option>`).join('');
+    $('#sFile').onchange = () => { const f = START_FILES[+$('#sFile').value]; if (!f || !f.first) return;
+      const ds = $('#sDate'); ds.min = fmtT(f.first).replace(' ', 'T'); ds.max = fmtT(f.last).replace(' ', 'T');
+      const v = Date.parse(ds.value + ':00Z') / 1000; if (!(v >= f.first + 45 * 86400 && v <= f.last)) ds.value = fmtT(Math.min(f.last - 86400, f.first + 45 * 86400)).slice(0, 10) + 'T02:00';
+      $('#dataInfo').textContent = `${f.name}: ${f.mb} MB, ${fmtT(f.first)} → ${fmtT(f.last)} ET`; };
+  } catch (e) {}
   setTheme(THEME, STYLE.bg === THEMES[THEME === 'light' ? 'dark' : 'light'].bg);
   $('#layout').value = ls('layout') || (MOBILE() ? '1' : '2h');
   buildLayout($('#layout').value);
   requestAnimationFrame(drawAll);
 }
 async function start(body) {
-  const r = await api('/api/start', body);
+  const r = await api('/api/start', body, 120000);
+  META = await api('/api/meta'); DEC = META.dec;                    // the data file may have changed
+  SYMBOL = /usa?500|spx|sp500|es[_\-]?/i.test(META.csv) ? 'US500' : (META.csv.split(/[-_.]/)[0] || 'Symbol').toUpperCase();
+  $$('.chead .sym').forEach(e => e.textContent = SYMBOL); applyStyle();
+  if (!body.resume && $('#sTf').value && charts[0]) { charts[0].tf = $('#sTf').value; const sel = charts[0].cell.querySelector('.tfSel'); if (sel) sel.value = charts[0].tf; saveChartCfg(); }
   S = r.state; T = S.T; drawings = (r.drawings || []).filter(d => !d.insight); UI = Object.assign({hidden: []}, r.ui || {});
   $('#startModal').classList.add('hidden');
   for (const c of charts) await loadChart(c);
   renderState(); ticketChanged();
 }
-$('#sGo').onclick = () => { const v = $('#sDate').value; if (!v) return toast('Pick a start date'); start({T: Date.parse(v + ':00Z') / 1000, balance: +$('#sBal').value, spread: +$('#sSpread').value, pv: +$('#sPv').value, commission: +$('#sComm').value}); };
+$('#sGo').onclick = () => { const v = $('#sDate').value; if (!v) return toast('Pick a start date'); const f = START_FILES[+$('#sFile').value]; start({csv: f ? f.path : undefined, T: Date.parse(v + ':00Z') / 1000, balance: +$('#sBal').value, spread: +$('#sSpread').value, pv: +$('#sPv').value, commission: +$('#sComm').value}); };
 $('#sResume').onclick = () => start({resume: true});
 init();
 </script></body></html>
