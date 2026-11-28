@@ -2057,6 +2057,24 @@ th{background:var(--panel);color:var(--mut);font-weight:400}
 #ocTable .badge{display:inline-block;border:1px solid #089981;color:#089981;border-radius:3px;padding:0 4px;font-size:11px;margin-right:3px}
 #ocTable .badge.s{border-color:#f23645;color:#f23645}
 @media (max-width: 820px){.lvMain{flex-direction:column}.lvSide.oa{width:auto;border-left:none;border-top:1px solid var(--line);max-height:55dvh}.lvAcct{height:150px}#lvSym{width:150px}}
+/* collapsible panels (order panel, positions panel, Tradier panels) */
+.colBtn{border:none!important;background:none!important;color:var(--mut)!important;cursor:pointer;padding:0 8px!important;font-size:14px;line-height:1;flex:none}
+.colBtn:hover{color:var(--txt)!important}
+#bottom.col,.lvAcct.col{height:auto!important}
+#bottom.col>:not(.tabs),.lvAcct.col>:not(.tabs){display:none!important}
+@media (min-width: 821px){
+  #side,.lvSide.oa{position:relative}
+  #side>.colBtn,.lvSide.oa>.colBtn{position:absolute;top:8px;right:6px;z-index:2}
+  #side.col,.lvSide.oa.col{width:30px!important;min-width:30px;padding:0!important;overflow:hidden}
+  #side.col>:not(.colBtn),.lvSide.oa.col>:not(.colBtn){display:none!important}
+  #side.col>.colBtn,.lvSide.oa.col>.colBtn{position:static;width:30px;height:100%;padding:10px 0!important;writing-mode:vertical-rl;display:block}
+}
+@media (max-width: 820px){
+  #side>.colBtn{display:none}
+  .lvSide.oa{position:relative}.lvSide.oa>.colBtn{position:absolute;top:10px;right:8px}
+  .lvSide.oa.col{max-height:none;height:auto;padding:6px 12px}
+  .lvSide.oa.col>:not(.colBtn){display:none!important}.lvSide.oa.col>.colBtn{position:static;width:100%;text-align:left}
+}
 @media (max-width: 820px){
   html,body{height:100dvh}
   button,select,input{font-size:14px}
@@ -2130,11 +2148,13 @@ th{background:var(--panel);color:var(--mut);font-weight:400}
       <div class="tabs">
         <button data-tab="pos" class="on">Positions</button><button data-tab="ord">Orders</button><button data-tab="hist">History</button><button data-tab="log">Log</button>
         <div id="acct"></div>
+        <button class="colBtn" data-col="bottom" data-name="Positions panel"></button>
       </div>
       <div id="tabbody"></div>
     </div>
   </div>
   <div id="side">
+    <button class="colBtn" data-col="side" data-name="Order panel"></button>
     <button id="sideClose">✕</button>
     <h4>Quick order</h4>
     <div class="row"><label>Risk %</label><input id="qRisk" type="number" step="0.1" value="1"><label style="width:auto">SL pts</label><input id="qSl" type="number" step="0.5" value="10"></div>
@@ -2215,11 +2235,12 @@ th{background:var(--panel);color:var(--mut);font-weight:400}
       <div id="lvChart"><div class="chartBtns"><button class="cbReset" title="Reset chart: auto-scale and jump to latest (Alt+R)">⟲</button><button class="cbLatest" title="Scroll to latest bar">»</button></div><div id="lvNote"></div></div>
       <div class="lvAcct">
         <div class="tabs"><button data-lt="bal" class="on">Balances</button><button data-lt="pos">Positions</button><button data-lt="ord">Orders</button>
-          <span class="k" style="margin-left:auto">Sandbox = paper money · Tradier sandbox data is 15-min delayed (real-time needs a production token)</span></div>
+          <span class="k" style="margin-left:auto">Sandbox = paper money · Tradier sandbox data is 15-min delayed (real-time needs a production token)</span><button class="colBtn" data-col="lvacct" data-name="Account panel"></button></div>
         <div id="lvTab"></div>
       </div>
     </div>
     <div class="lvSide oa">
+      <button class="colBtn" data-col="lvside" data-name="New position panel"></button>
       <div class="oaHead"><b>New Position</b><span class="oaChip" id="oaChip">—</span></div>
       <div class="oaRow3">
         <div><div class="oaL">Symbol</div><div class="oaSym" id="oaSym">—</div></div>
@@ -3211,6 +3232,21 @@ $('#bInd').onclick = e => {
 };
 $('#fBuy').onclick = () => quick('buy'); $('#fSell').onclick = () => quick('sell');
 $('#fTrade').onclick = () => $('#side').classList.toggle('open');
+// ---------------------------------------------------------------- collapsible panels (remembered in this browser)
+const COL_EL = {side: '#side', bottom: '#bottom', lvacct: '.lvAcct', lvside: '.lvSide.oa'};
+$$('.colBtn').forEach(b => {
+  const k = b.dataset.col, el = $(COL_EL[k]), nm = b.dataset.name, vert = k === 'bottom' || k === 'lvacct';
+  const set = (on, save) => {
+    el.classList.toggle('col', on);
+    b.textContent = vert ? (on ? '▴' : '▾') : (on ? '« ' + nm : '»');
+    b.title = (on ? 'Show ' : 'Hide ') + nm.toLowerCase();
+    if (save) { try { localStorage.setItem('col_' + k, on ? '1' : ''); } catch (e) {} }
+    requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));      // charts / canvases refit
+  };
+  let saved = false; try { saved = localStorage.getItem('col_' + k) === '1'; } catch (e) {}
+  set(saved, false);
+  b.onclick = e => { e.stopPropagation(); set(!el.classList.contains('col'), true); };
+});
 $('#sideClose').onclick = () => $('#side').classList.remove('open');
 $('#layout').onchange = async e => { buildLayout(e.target.value); for (const c of charts) await loadChart(c); };
 
