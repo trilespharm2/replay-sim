@@ -1445,6 +1445,30 @@ def tr_bars(symbol, interval="5min", days=5):
     return out
 
 
+TR_TF = {"1m": ("1min", 1, 5), "2m": ("1min", 2, 5), "3m": ("1min", 3, 5), "5m": ("5min", 5, 15), "10m": ("5min", 10, 15),
+         "15m": ("15min", 15, 35), "30m": ("15min", 30, 35), "1H": ("15min", 60, 35), "2H": ("15min", 120, 35), "4H": ("15min", 240, 35),
+         "D": ("daily", 0, 0), "W": ("weekly", 0, 0)}
+
+
+def tr_bars_tf(symbol, tf):
+    """Tradier candles for a replay-style timeframe (1m … 4H, D, W). Bigger intraday frames are built from 1/5/15-minute data."""
+    iv, mins, days = TR_TF.get(tf, TR_TF["5m"])
+    b = tr_bars(symbol, iv, days) if days else tr_bars(symbol, iv)
+    base = {"1min": 1, "5min": 5, "15min": 15}.get(iv, 0)
+    if not b["t"] or not base or mins <= base or b.get("note"):
+        return b
+    sec, off = mins * 60, (6 * 3600 if mins >= 60 else 0)        # hourly+ candles line up with the 18:00 ET trading day
+    out, cur = dict(t=[], o=[], h=[], l=[], c=[], v=[]), None
+    for i, t in enumerate(b["t"]):
+        k = (t + off) // sec * sec - off
+        if k != cur:
+            cur = k
+            out["t"].append(k); out["o"].append(b["o"][i]); out["h"].append(b["h"][i]); out["l"].append(b["l"][i]); out["c"].append(b["c"][i]); out["v"].append(b["v"][i])
+        else:
+            out["h"][-1] = max(out["h"][-1], b["h"][i]); out["l"][-1] = min(out["l"][-1], b["l"][i]); out["c"][-1] = b["c"][i]; out["v"][-1] += b["v"][i]
+    return out
+
+
 # ============================================================ Dukascopy 1-minute downloader (uses the dukascopy-node CLI)
 DL = dict(state="idle", log=[], proc=None, target=None, msg="", rows_new=0, rows_total=0, overwritten=0)
 
@@ -1752,6 +1776,8 @@ class H(BaseHTTPRequestHandler):
                     raise ValueError("Path not allowed")
                 return self._send(200, tr_req("GET", path, q))
             if u.path == "/api/tr/bars":
+                if q.get("tf"):
+                    return self._send(200, tr_bars_tf(q["symbol"].upper(), q["tf"]))
                 return self._send(200, tr_bars(q["symbol"].upper(), q.get("interval", "5min"), float(q.get("days", 5) or 5)))
             return self._send(404, dict(error="not found"))
         except Exception as ex:
@@ -2008,7 +2034,16 @@ th{background:var(--panel);color:var(--mut);font-weight:400}
 .modal .box,.fpanel{background:var(--panel);border-color:var(--line)}
 .card,.rbox{background:var(--panel2);border-color:var(--line)}
 #bSess{font-weight:600;min-width:46px}
-#liveView{position:fixed;inset:0;z-index:44;background:var(--bg);display:flex;flex-direction:column}
+#liveView{display:none!important}
+/* Tradier (live) mode reuses the main screen: same charts, drawing tools, indicators, markers and chart settings */
+body.live .replayOnly,body.live #top>.sep,body.live #bottom,body.live #side,body.live #fab,body:not(.live) .liveOnly{display:none!important}
+body.live #lvSug{position:fixed}   /* the top bar scrolls sideways on small screens; keep the list outside it */
+#top .lvTop{height:auto;border:none;padding:0;background:none;flex:0 1 auto;overflow:visible}
+#lvInt{display:none!important}
+body.live #top .lvTitle{display:none}body.live #top #lvSym{width:110px}body.live #top .lvQuote .k:first-of-type{display:none}
+body.live #top #lvConn{max-width:150px;overflow:hidden;text-overflow:ellipsis}
+.chead .cnote{color:var(--mut);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+body.live .chead .sym{cursor:pointer;text-decoration:underline dotted}
 .lvTop{height:44px;display:flex;align-items:center;gap:6px;padding:0 8px;border-bottom:1px solid var(--line);background:var(--panel);white-space:nowrap;overflow-x:auto}
 .lvTop .sep{width:1px;height:22px;background:var(--line);margin:0 4px}.lvTitle{font-size:14px}
 .lvBadge{font-size:11px;padding:2px 8px;border-radius:10px;background:var(--panel2);color:var(--mut)}.lvBadge.ok{background:#08998133;color:#089981}
@@ -2351,6 +2386,7 @@ let T = 0;                // cursor
 let charts = [];          // chart objects
 let activeIdx = 0;
 let drawings = [];
+let LIVE = false, RP = null;   // LIVE = Tradier mode on the main screen; RP = replay state kept while it is on
 let tool = 'cursor', magnet = false, selected = null, playing = false, busy = false;
 let lineDrag = null;      // dragging SL/TP/order price
 const CONF = ['Liquidity sweep', 'FVG', 'Order block', 'Breaker', 'MSS / CHoCH', 'Displacement', 'PO3', 'HTF bias', 'Killzone', 'Premium/Discount', 'SMT', 'OTE'];
@@ -2401,7 +2437,8 @@ function candleOpts() {
 }
 const LAYOUTS = {'1': [1, 1, 1], '2h': [2, 2, 1], '2v': [2, 1, 2], '3': [3, 2, 2], '4': [4, 2, 2]};
 function buildLayout(lay) {
-  const prev = ls('charts') || [{tf: '15m', inds: []}, {tf: '1H', inds: []}, {tf: '5m', inds: []}, {tf: '4H', inds: []}];
+  const prev = LIVE ? (ls('lvCharts') || [{tf: '5m', sym: LV.sym, inds: []}, {tf: '5m', sym: 'QQQ', inds: []}, {tf: '15m', sym: 'IWM', inds: []}, {tf: 'D', sym: 'DIA', inds: []}])
+                    : (ls('charts') || [{tf: '15m', inds: []}, {tf: '1H', inds: []}, {tf: '5m', inds: []}, {tf: '4H', inds: []}]);
   charts.forEach(c => { c.cleanup.forEach(f => f()); c.chart.remove(); });
   charts = [];
   const g = $('#grid'); g.innerHTML = '';
@@ -2409,16 +2446,17 @@ function buildLayout(lay) {
   g.style.gridTemplateColumns = `repeat(${cols}, 1fr)`; g.style.gridTemplateRows = `repeat(${rows}, 1fr)`;
   for (let i = 0; i < n; i++) {
     const cfg = prev[i] || {tf: ['15m', '1H', '5m', '4H'][i], inds: []};
+    const sym = LIVE ? (cfg.sym || ['SPY', 'QQQ', 'IWM', 'DIA'][i]) : null;
     const cell = document.createElement('div'); cell.className = 'cell';
     if (lay === '3' && i === 0) cell.style.gridRow = '1 / span 2';
-    cell.innerHTML = `<div class="chead"><span class="sym">${SYMBOL}</span><select class="tfSel">${Object.keys(TFMIN).map(t => `<option ${t === cfg.tf ? 'selected' : ''}>${t}</option>`).join('')}</select><span class="ohlc"></span></div><div class="cbody"></div>`;
+    cell.innerHTML = `<div class="chead"><span class="sym" ${LIVE ? 'title="Click, then type a symbol in the search box at the top"' : ''}>${LIVE ? sym : SYMBOL}</span><select class="tfSel">${Object.keys(TFMIN).map(t => `<option ${t === cfg.tf ? 'selected' : ''}>${t}</option>`).join('')}</select><span class="ohlc"></span><span class="cnote"></span></div><div class="cbody"></div>`;
     g.appendChild(cell);
     const body = cell.querySelector('.cbody');
     const chart = LW.createChart(body, chartOpts());
     const cs = chart.addSeries(LW.CandlestickSeries, candleOpts());
     const ov = document.createElement('canvas'); ov.className = 'ov'; body.appendChild(ov);
     const cbx = document.createElement('div'); cbx.className = 'chartBtns'; cbx.innerHTML = '<button class="cbReset" title="Reset chart: auto-scale and jump to latest (Alt+R)">⟲</button><button class="cbLatest" title="Scroll to latest bar">»</button>'; body.appendChild(cbx);
-    const c = {i, tf: cfg.tf, cell, body, chart, cs, ov, ctx: ov.getContext('2d'), bars: {t: [], o: [], h: [], l: [], c: []}, inds: [], priceLines: [], loadingOlder: false, prevT: 0, cleanup: []};
+    const c = {i, sym, tf: cfg.tf, cell, body, chart, cs, ov, ctx: ov.getContext('2d'), bars: {t: [], o: [], h: [], l: [], c: []}, inds: [], priceLines: [], loadingOlder: false, prevT: 0, cleanup: []};
     cbx.querySelector('.cbReset').onclick = () => resetChart(c); cbx.querySelector('.cbLatest').onclick = () => c.chart.timeScale().scrollToRealTime();
     charts.push(c);
     (cfg.inds || []).forEach(d => addIndicator(c, d.type, d.p, d.color, false));
@@ -2426,17 +2464,21 @@ function buildLayout(lay) {
     cell.addEventListener('mousedown', () => setActive(i), true);
     chart.subscribeCrosshairMove(prm => onCross(c, prm));
     chart.timeScale().subscribeVisibleLogicalRangeChange(r => { if (r && r.from < 30) loadOlder(c); });
+    if (LIVE) cell.querySelector('.sym').onclick = () => { setActive(i); $('#lvSym').select(); };
     attachMouse(c);
   }
   activeIdx = Math.min(activeIdx, n - 1); setActive(activeIdx);
-  ls('layout', lay);
+  ls(LIVE ? 'lvLayout' : 'layout', lay);
 }
 function saveChartCfg() {
-  const prev = ls('charts') || [];
-  charts.forEach(c => prev[c.i] = {tf: c.tf, inds: c.inds.map(d => ({type: d.type, p: d.p, color: d.color}))});
-  ls('charts', prev);
+  const key = LIVE ? 'lvCharts' : 'charts', prev = ls(key) || [];
+  charts.forEach(c => prev[c.i] = Object.assign({tf: c.tf, inds: c.inds.map(d => ({type: d.type, p: d.p, color: d.color}))}, LIVE ? {sym: c.sym} : {}));
+  ls(key, prev);
 }
-function setActive(i) { activeIdx = i; charts.forEach((c, k) => c.cell.classList.toggle('active', k === i && charts.length > 1)); }
+function setActive(i) {
+  activeIdx = i; charts.forEach((c, k) => c.cell.classList.toggle('active', k === i && charts.length > 1));
+  if (LIVE && charts[i] && charts[i].sym !== LV.sym) lvFocusSym(charts[i].sym);     // order panel follows the active chart
+}
 function applyStyle() {
   charts.forEach(c => { c.chart.applyOptions(chartOpts()); c.cs.applyOptions(candleOpts()); });
   ls('styleTV', STYLE);
@@ -2461,6 +2503,7 @@ function mergeBars(c, b) {
   refreshInd(c);
 }
 async function loadChart(c) {
+  if (LIVE) return lvLoadChart(c);
   const gen = c.gen = (c.gen || 0) + 1;                  // newer loads (e.g. another TF change) win
   c.loading = true; c.noMore = false;
   try {
@@ -2474,7 +2517,7 @@ async function loadChart(c) {
   } finally { if (gen === c.gen) setTimeout(() => { if (gen === c.gen) c.loading = false; }, 300); }
 }
 async function loadOlder(c) {
-  if (c.loading || c.loadingOlder || !c.bars.t.length || c.noMore) return;
+  if (LIVE || c.loading || c.loadingOlder || !c.bars.t.length || c.noMore) return;
   c.loadingOlder = true;
   const gen = c.gen, tf = c.tf, first = c.bars.t[0];
   try {
@@ -2488,7 +2531,7 @@ async function loadOlder(c) {
   } finally { c.loadingOlder = false; }
 }
 async function move(body) {
-  if (busy) return; busy = true;
+  if (busy || LIVE) return; busy = true;
   try {
     body.sess = SESS;
     body.charts = charts.filter(c => !c.loading).map(c => ({key: c.i, tf: c.tf, since: c.bars.t.length ? c.bars.t[c.bars.t.length - 1] : null, prevT: c.prevT}));
@@ -2573,8 +2616,9 @@ function paneDims(c) { const s = c.chart.paneSize(0); return {w: s.width, h: s.h
 
 // ---------------------------------------------------------------- drawings
 let drawSaveTimer;
-window.addEventListener('beforeunload', () => { if (S) navigator.sendBeacon('/api/drawings', JSON.stringify({drawings, ui: UI})); });
-function saveDrawings() { clearTimeout(drawSaveTimer); drawSaveTimer = setTimeout(() => api('/api/drawings', {drawings, ui: UI}).catch(() => {}), 600); }
+window.addEventListener('beforeunload', () => { if (LIVE) lvSaveDrawings(); if (S) navigator.sendBeacon('/api/drawings', JSON.stringify({drawings: LIVE ? RP.drawings : drawings, ui: UI})); });
+function lvSaveDrawings() { ls('lvDrawings', drawings.filter(d => !d.insight)); }
+function saveDrawings() { clearTimeout(drawSaveTimer); if (LIVE) { drawSaveTimer = setTimeout(lvSaveDrawings, 300); return; } drawSaveTimer = setTimeout(() => api('/api/drawings', {drawings, ui: UI}).catch(() => {}), 600); }
 const FIB_DEF = [0, 0.236, 0.382, 0.5, 0.618, 0.705, 0.786, 1, -0.272, -0.618, -1];
 const FIB_COL = r => r === 0 || r === 1 ? '#9e9e9e' : r < 0 ? '#ab47bc' : r === 0.5 ? '#42a5f5' : r >= 0.618 && r <= 0.79 ? '#f5a623' : '#26a69a';
 const NEED = {hline: 1, hray: 1, vline: 1, text: 1, trend: 2, ray: 2, rect: 2, fib: 2, long: 2, short: 2};
@@ -2699,7 +2743,7 @@ function drawAll() {
     if (c.inds.some(x => x.type === 'levels')) drawLevels(c, g, w);
     drawMarkers(c, g, w, h);
     drawTrades(c, g, w);
-    for (const d of drawings.concat(pending ? [pending] : [])) drawOne(c, g, d, w, h, d === selected);
+    for (const d of drawings.concat(pending ? [pending] : [])) { if (LIVE && d.sym && d.sym !== c.sym) continue; drawOne(c, g, d, w, h, d === selected); }
     g.restore();
   }
   requestAnimationFrame(drawAll);
@@ -2747,7 +2791,7 @@ function drawOne(c, g, d, w, h, sel) {
       const risk = Math.abs(L.entry - L.stop), units = S ? (S.balance * (+$('#qRisk').value || 1) / 100 / (risk * (S.pv || 1))) : 0;
       label(g, xl + 4, yt + (L.dir === 1 ? 14 : -4), `Target ${fp(L.target)}  (${(Math.abs(L.target - L.entry)).toFixed(DEC)} pts)  R:R ${L.rr.toFixed(2)}`, '#fff', '#26a69acc');
       label(g, xl + 4, ys + (L.dir === 1 ? -4 : 14), `Stop ${fp(L.stop)}  (${risk.toFixed(DEC)} pts)`, '#fff', '#ef5350cc');
-      label(g, xl + 4, ye - 4, `${d.type.toUpperCase()} ${fp(L.entry)}  ·  ${units.toFixed(2)} u @ ${$('#qRisk').value}%`, '#fff', '#333c');
+      label(g, xl + 4, ye - 4, `${d.type.toUpperCase()} ${fp(L.entry)}` + (LIVE ? '' : `  ·  ${units.toFixed(2)} u @ ${$('#qRisk').value}%`), '#fff', '#333c');
       handles.push([xl, ye], [xl, ys], [xl, yt], [xr, ye]); d._h = {entry: [xl, ye], stop: [xl, ys], target: [xl, yt], right: [xr, ye]}; break; }
   }
   if (sel) { g.fillStyle = '#fff'; g.strokeStyle = d.color; g.lineWidth = 1.5; for (const [x, y] of handles) { g.beginPath(); g.arc(x, y, 4.5, 0, 6.3); g.fill(); g.stroke(); } }
@@ -2757,6 +2801,7 @@ function hitTest(c, x, y) {
   const {w, h} = paneDims(c);
   for (let k = drawings.length - 1; k >= 0; k--) {
     const d = drawings[k], a = d.pts[0], b = d.pts[1];
+    if (LIVE && d.sym && d.sym !== c.sym) continue;                 // live: each symbol keeps its own drawings
     const x1 = X(c, a.t), y1 = Y(c, a.p), x2 = X(c, b.t), y2 = Y(c, b.p);
     const near = (hx, hy) => hx != null && hy != null && Math.hypot(x - hx, y - hy) < HT * 1.5;
     if (d.type === 'ictline' || d.type === 'ictbox') { const r_ = hitIct(c, d, x, y, w); if (r_) return r_; continue; }
@@ -2799,7 +2844,7 @@ function attachMouse(c) {
       if (pending) {                                   // second tap of a two-point tool
         pending.pts[1] = p; drawings.push(pending); selected = pending; pending = null; showSel(); finishTool(); return true;
       }
-      const d = newDrawing(tool, p); if (!d) return true; pending = d;
+      const d = newDrawing(tool, p); if (!d) return true; if (LIVE) d.sym = c.sym; pending = d;
       if (NEED[tool] === 1) { drawings.push(d); pending = null; selected = d; showSel(); finishTool(); }
       else { lock(true); drag = {mode: 'create', d}; }
       return true;
@@ -2884,7 +2929,7 @@ function showSel() {
   const f = $('#selFloat'); f.classList.toggle('show', !!selected);
   if (selected) {
     const pos = selected.type === 'long' || selected.type === 'short';
-    f.innerHTML = `<button id="sfDel">🗑 Delete</button>${pos ? `<button class="${selected.type === 'long' ? 'buy' : 'sell'}" id="sfSend">Send order</button>` : ''}<button id="sfX">✕</button>`;
+    f.innerHTML = `<button id="sfDel">🗑 Delete</button>${pos && !LIVE ? `<button class="${selected.type === 'long' ? 'buy' : 'sell'}" id="sfSend">Send order</button>` : ''}<button id="sfX">✕</button>`;
     $('#sfDel').onclick = deleteSel; $('#sfX').onclick = () => { selected = null; showSel(); };
     if ($('#sfSend')) $('#sfSend').onclick = () => sendPosition(selected, 'auto');
   }
@@ -2931,7 +2976,7 @@ async function sendPosition(d, how) {
 function ctxMenu(x, y, d) {
   closeMenus(); const m = document.createElement('div'); m.className = 'menu'; m.style.left = x + 'px'; m.style.top = y + 'px';
   const items = [['Delete', deleteSel], ['Clone', () => { const k = JSON.parse(JSON.stringify(d)); k.id = Math.random(); drawings.push(k); selected = k; saveDrawings(); }]];
-  if (d.type === 'long' || d.type === 'short') items.unshift(['Send as order', () => sendPosition(d, 'auto')]);
+  if ((d.type === 'long' || d.type === 'short') && !LIVE) items.unshift(['Send as order', () => sendPosition(d, 'auto')]);
   items.forEach(([t, f]) => { const it = document.createElement('div'); it.textContent = t; it.onclick = () => { closeMenus(); f(); }; m.appendChild(it); });
   document.body.appendChild(m); clampMenu(m);
 }
@@ -2945,7 +2990,7 @@ document.addEventListener('mousedown', e => { if (!e.target.closest('.menu') && 
 
 // overlay extras
 function drawTrades(c, g, w) {
-  if (!S) return;
+  if (!S || LIVE) return;
   for (const tr of (MK.showClosed ? S.trades : [])) {
     if (isHidden(tr.id)) continue;
     const x1 = X(c, tr.entry_time), x2 = X(c, tr.exit_time), y1 = Y(c, tr.entry), y2 = Y(c, tr.exit);
@@ -2968,7 +3013,7 @@ function drawTrades(c, g, w) {
   }
 }
 function drawLevels(c, g, w) {
-  if (!S || !S.levels) return;
+  if (!S || !S.levels || LIVE) return;
   const colors = {PDH: '#e91e63', PDL: '#e91e63', 'Asia H': STYLE.sessAsia, 'Asia L': STYLE.sessAsia, 'London H': STYLE.sessLondon, 'London L': STYLE.sessLondon,
     'Midnight open': '#bdbdbd', 'Day open (18:00)': '#757575', 'NY open 09:30': STYLE.sessNY};
   for (const [k, v] of Object.entries(S.levels)) {
@@ -3073,7 +3118,7 @@ $('#bTheme').onclick = () => setTheme(THEME === 'light' ? 'dark' : 'light');
 function updatePriceLines() {
   for (const c of charts) {
     c.priceLines.forEach(l => c.cs.removePriceLine(l)); c.priceLines = [];
-    if (!S) continue;
+    if (!S || LIVE) continue;
     const add = (price, color, title, style = 0) => c.priceLines.push(c.cs.createPriceLine({price, color, lineWidth: 1, lineStyle: style, axisLabelVisible: true, title}));
     if (!MK.showOpen) continue;
     for (const p of S.positions) {
@@ -3259,11 +3304,12 @@ function resetChart(c) {
   const n = c.bars.t.length; if (n) c.chart.timeScale().setVisibleLogicalRange({from: Math.max(0, n - 150), to: n + 8});
 }
 document.addEventListener('keydown', e => {
-  if (e.altKey && (e.key === 'r' || e.key === 'R')) { e.preventDefault(); if (!$('#liveView').classList.contains('hidden')) lvRecenter(); else charts.forEach(resetChart); }
+  if (e.altKey && (e.key === 'r' || e.key === 'R')) { e.preventDefault(); charts.forEach(resetChart); }
 }, true);
 document.addEventListener('keydown', e => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
   const k = e.key;
+  if (LIVE && (k === 'ArrowRight' || k === 'ArrowLeft' || k === ' ')) return;     // no replay stepping on live charts
   if (k === 'ArrowRight') { e.preventDefault(); $('#bFwd').click(); }
   else if (k === 'ArrowLeft') { e.preventDefault(); $('#bBack').click(); }
   else if (k === ' ') { e.preventDefault(); $('#bPlay').click(); }
@@ -3474,6 +3520,14 @@ $('#fsTf').onchange = () => { if ($('#fsTf').value !== 'Any') { $('#insTf').valu
 $('#insTf').addEventListener('change', () => { if ($('#fsTf').value !== 'Any') $('#fsTf').value = $('#insTf').value; });
 
 // ---------------------------------------------------------------- 📡 Live trading (Tradier sandbox) – OptionAlpha-style New Position
+// Tradier mode lives on the main screen: its bar joins the top bar, account + order panels sit around the shared charts
+['clock', 'live', 'bBack', 'bPlay', 'bFwd', 'stepTf', 'speed', 'bLive', 'bGoto', 'bSess', 'bData', 'bLiveTr', 'bInsight', 'bFinal'].forEach(id => $('#' + id)?.classList.add('replayOnly'));
+(() => {
+  const top = $('#top'), lt = $('.lvTop'), acct = $('.lvAcct'), side = $('.lvSide.oa'), back = $('#lvBack');
+  [lt, acct, side, back].forEach(e => e.classList.add('liveOnly'));
+  top.insertBefore(lt, top.firstChild); top.appendChild(back);
+  $('#center').appendChild(acct); $('#main').appendChild(side);
+})();
 const LV = {sym: ls('lvSym') || 'SPY', chart: null, cs: null, vs: null, quote: null, exps: [], chain: [], byK: {}, strikes: [], strat: ls('lvStrat') || 'long_put_spread',
             legs: [], eqSide: 'buy', timer: null, tab: 'bal', acct: null, connected: false, ocN: 8, hoverX: null, M: null, working: false};
 const arr = x => Array.isArray(x) ? x : x ? [x] : [];
@@ -3511,32 +3565,59 @@ async function lvStatus() {
   return s;
 }
 async function lvOpen() {
-  $('#liveView').classList.remove('hidden'); playing = false;
-  if (!LV.chart) {
-    LV.chart = LW.createChart($('#lvChart'), chartOpts());
-    LV.cs = LV.chart.addSeries(LW.CandlestickSeries, candleOpts());
-    LV.vs = LV.chart.addSeries(LW.HistogramSeries, {priceScaleId: 'vol', priceFormat: {type: 'volume'}, lastValueVisible: false, priceLineVisible: false});
-    LV.chart.priceScale('vol').applyOptions({scaleMargins: {top: 0.85, bottom: 0}});
-    $('#lvChart .cbReset').onclick = () => lvRecenter();
-    $('#lvChart .cbLatest').onclick = () => LV.chart.timeScale().scrollToRealTime();
-  } else { LV.chart.applyOptions(chartOpts()); LV.cs.applyOptions(candleOpts()); }
+  if (!LIVE) {                                         // switch the main screen to live charts
+    playing = false;
+    RP = {drawings, layout: $('#layout').value, dec: DEC};
+    LIVE = true; document.body.classList.add('live');
+    drawings = ls('lvDrawings') || []; selected = null; pending = null; showSel(); setTool('cursor'); DEC = 2;
+    const lay = ls('lvLayout') || '1'; $('#layout').value = lay; buildLayout(lay);
+    requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
+  }
+  LV.sym = charts[activeIdx]?.sym || LV.sym;
   $('#lvSym').value = LV.sym; $('#oaSym').textContent = LV.sym;
   const s = await lvStatus().catch(() => ({}));
-  if (!s.connected) { lvKeyOpen(); return; }
-  await lvLoadAll();
-  clearInterval(LV.timer); LV.timer = setInterval(() => { if (!$('#liveView').classList.contains('hidden') && !LV.working) lvRefresh(); }, LV.rt ? 3000 : 15000);
+  if (!s.connected) { charts.forEach(c => lvNote(c, 'Connect Tradier (🔑) to load charts')); lvKeyOpen(); return; }
+  await lvLoadAll(); lvTimer();
 }
-function lvClose() { $('#liveView').classList.add('hidden'); clearInterval(LV.timer); }
-function lvRecenter() {
-  if (!LV.chart) return;
-  LV.chart.priceScale('right').applyOptions({autoScale: true});
-  const n = LV.cs.data().length; if (n) LV.chart.timeScale().setVisibleLogicalRange({from: Math.max(0, n - 150), to: n + 5});
+function lvTimer() { clearInterval(LV.timer); LV.timer = setInterval(() => { if (LIVE && !LV.working) lvRefresh(); }, LV.rt ? 3000 : 15000); }
+function lvClose() {
+  clearInterval(LV.timer);
+  if (!LIVE) return;
+  lvSaveDrawings();
+  LIVE = false; document.body.classList.remove('live');
+  drawings = RP.drawings; selected = null; pending = null; showSel(); setTool('cursor'); DEC = RP.dec;
+  const lay = ls('layout') || RP.layout; $('#layout').value = lay; buildLayout(lay);
+  if (S) charts.forEach(c => loadChart(c));
+  requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
+}
+function lvRecenter() { charts.forEach(resetChart); }
+const lvNote = (c, m) => { const e = c.cell.querySelector('.cnote'); if (e) e.textContent = m || ''; };
+async function lvLoadChart(c, keepView) {
+  const gen = c.gen = (c.gen || 0) + 1, sym = c.sym, tf = c.tf;
+  c.loading = true;
+  try {
+    const b = await api(`/api/tr/bars?symbol=${encodeURIComponent(sym)}&tf=${tf}`, undefined, 30000);
+    if (gen !== c.gen || !LIVE || !charts.includes(c)) return;
+    const had = c.bars.t.length;
+    setBars(c, b);
+    if (!c.vs) { c.vs = c.chart.addSeries(LW.HistogramSeries, {priceScaleId: 'vol', priceFormat: {type: 'volume'}, lastValueVisible: false, priceLineVisible: false}); c.chart.priceScale('vol').applyOptions({scaleMargins: {top: 0.85, bottom: 0}}); }
+    c.vs.setData(b.t.map((t, i) => ({time: t, value: b.v[i] || 0, color: b.c[i] >= b.o[i] ? '#08998155' : '#f2364555'})));
+    lvNote(c, b.note || (b.t.length ? '' : `No ${tf} data from Tradier for ${sym}`));
+    if (!keepView || !had) resetChart(c);
+    onCross(c, null);
+  } catch (e) { if (gen === c.gen) lvNote(c, e.message); }
+  finally { if (gen === c.gen) c.loading = false; }
 }
 async function lvLoadAll() {
-  await Promise.allSettled([lvQuote(), lvBars(), lvAccount()]);
+  LV.barsAt = Date.now();
+  await Promise.allSettled([lvQuote(), lvAccount(), ...charts.map(c => lvLoadChart(c))]);
   await lvExpiries().catch(e => lvMsg(e.message, true));
 }
-async function lvRefresh() { await Promise.allSettled([lvQuote(), lvBars(true), lvAccount(), lvChainRefresh()]); }
+async function lvRefresh() {
+  const bars = Date.now() - (LV.barsAt || 0) > 14000;           // candles at most every ~15 s (stays inside Tradier's rate limits)
+  if (bars) LV.barsAt = Date.now();
+  await Promise.allSettled([lvQuote(), lvAccount(), lvChainRefresh(), ...(bars ? charts.map(c => lvLoadChart(c, true)) : [])]);
+}
 
 // ---------- quote + chart
 async function lvQuote() {
@@ -3549,16 +3630,6 @@ async function lvQuote() {
   $('#oaChip').textContent = `${q.symbol} ${$f(+q.last)}`;
   oaRender();
 }
-async function lvBars(keepView) {
-  const it = $('#lvInt').value, days = {'1min': 3, '5min': 10, '15min': 25}[it] || 0;
-  const b = await api(`/api/tr/bars?symbol=${encodeURIComponent(LV.sym)}&interval=${it}&days=${days}`, undefined, 30000);
-  const d = b.t.map((t, i) => ({time: t, open: b.o[i], high: b.h[i], low: b.l[i], close: b.c[i]}));
-  LV.cs.setData(d);
-  LV.vs.setData(b.t.map((t, i) => ({time: t, value: b.v[i], color: b.c[i] >= b.o[i] ? '#08998155' : '#f2364555'})));
-  $('#lvNote').textContent = b.note || (d.length ? '' : `Tradier returned no ${it} data for ${LV.sym}.`);
-  if (!keepView) lvRecenter();
-}
-
 // ---------- account
 async function lvAccount() {
   if (!LV.acct) return;
@@ -3609,19 +3680,27 @@ $('#lvSym').addEventListener('input', e => {
       const S_ = arr(((await tr('markets/search', {q, indexes: 'true'})).securities || {}).security).slice(0, 25);
       const box = $('#lvSug'); if (!S_.length) { box.classList.add('hidden'); return; }
       box.innerHTML = S_.map(s => `<div data-s="${s.symbol}"><b>${s.symbol}</b> <span class="k">${s.type || ''}</span> ${(s.description || '').slice(0, 40)}</div>`).join(''); box.classList.remove('hidden');
+      const r = $('#lvSym').getBoundingClientRect(); box.style.left = r.left + 'px'; box.style.top = (r.bottom + 2) + 'px';
     } catch (err) {}
   }, 250);
 });
 $('#lvSug').onclick = e => { const d = e.target.closest('[data-s]'); if (d) lvSetSym(d.dataset.s); };
 $('#lvSym').addEventListener('keydown', e => { if (e.key === 'Enter') lvSetSym(e.target.value); });
 document.addEventListener('mousedown', e => { if (!e.target.closest('.lvSymBox')) $('#lvSug').classList.add('hidden'); });
-async function lvSetSym(s) {
+async function lvSetSym(s) {                         // search box: put a symbol on the active chart
   s = (s || '').trim().toUpperCase(); if (!s) return;
-  LV.sym = s; ls('lvSym', s); $('#lvSym').value = s; $('#oaSym').textContent = s; $('#lvSug').classList.add('hidden');
-  LV.chain = []; LV.byK = {}; LV.strikes = []; LV.legs = [];
-  await lvLoadAll();
+  $('#lvSug').classList.add('hidden');
+  const c = charts[activeIdx];
+  if (LIVE && c) { c.sym = s; c.cell.querySelector('.sym').textContent = s; saveChartCfg(); lvLoadChart(c); }
+  await lvFocusSym(s);
 }
-$('#lvInt').onchange = () => lvBars().catch(e => lvMsg(e.message, true));
+async function lvFocusSym(s) {                       // quote, order panel and option chain follow the active chart's symbol
+  LV.sym = s; ls('lvSym', s); $('#lvSym').value = s; $('#oaSym').textContent = s;
+  LV.chain = []; LV.byK = {}; LV.strikes = []; LV.legs = [];
+  if (!LV.connected) return;
+  await lvQuote().catch(() => {});
+  await lvExpiries().catch(e => lvMsg(e.message, true));
+}
 $('#lvRefresh').onclick = () => lvLoadAll();
 
 // ---------- expirations & chain
@@ -3793,11 +3872,11 @@ function oaDrawPay(hx) {
 }
 $('#oaCanvas').addEventListener('mousemove', e => oaDrawPay(e.offsetX));
 $('#oaCanvas').addEventListener('mouseleave', () => oaDrawPay());
-window.addEventListener('resize', () => { if (!$('#liveView').classList.contains('hidden')) oaDrawPay(); });
+window.addEventListener('resize', () => { if (LIVE) oaDrawPay(); });
 
 // ---------- steppers
-$('#liveView').addEventListener('click', e => {
-  const b = e.target.closest('[data-st]'); if (!b) return;
+document.addEventListener('click', e => {
+  const b = e.target.closest('.lvSide [data-st]'); if (!b) return;
   const d = +b.dataset.d;
   if (b.dataset.st === 'qty') { $('#oaQty').value = Math.max(1, (+$('#oaQty').value || 1) + d); }
   else { const v = +$('#oaPx').value || 0, t = LV.strat === 'equity' ? 0.01 : tick(v); $('#oaPx').value = Math.max(0, roundT(v + d * t)).toFixed(2); }
@@ -3930,8 +4009,7 @@ $('#lvKeyGo').onclick = async () => {
   try {
     const r = await api('/api/tr/connect', {token: $('#lvTok').value.trim(), account: $('#lvAcctSel').value, data_token: $('#lvTokRT').value.trim() || undefined}, 30000); $('#lvTokRT').value = '';
     $('#lvTok').value = ''; $('#lvAcctSel').innerHTML = r.accounts.map(a => `<option ${a === r.account ? 'selected' : ''}>${a}</option>`).join('');
-    $('#lvKeyModal').classList.add('hidden'); await lvStatus(); await lvLoadAll();
-    clearInterval(LV.timer); LV.timer = setInterval(() => { if (!$('#liveView').classList.contains('hidden') && !LV.working) lvRefresh(); }, LV.rt ? 3000 : 15000);
+    $('#lvKeyModal').classList.add('hidden'); await lvStatus(); await lvLoadAll(); lvTimer();
   } catch (e) { toast(e.message, 5000); }
 };
 $('#lvDisc').onclick = async () => { await api('/api/tr/disconnect', {}); await lvStatus(); $('#lvKeyModal').classList.add('hidden'); lvMsg('Disconnected.'); };

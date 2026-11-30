@@ -170,7 +170,9 @@ Use the ƒ tool (or press F) and drag from one swing to the other. The default l
 
 ## 📡 Tradier (sandbox live trading)
 Click **📡 Tradier** in the top bar, then paste your **sandbox** access token (Tradier → API Access). The token is saved only on this computer in `tradier_config.json`; you can also set the `TRADIER_TOKEN` environment variable instead. Orders go to Tradier's paper-trading sandbox, and its market data is delayed.
-- **Charts and quotes:** search any symbol (stocks, ETFs, indexes such as SPX). Intervals are 1m, 5m, 15m, D and W; the chart refreshes every 15 s.
+- **Same chart tools as the replay:** drawing tools, Indicators, Markers, Day H/L, light/dark and ⚙ Chart settings all work on the live charts. ICT levels and ETH/RTH are replay-only.
+- **Several symbols at once:** pick a layout (1, 2 side by side, 2 stacked, 1+2 or 4) and give each chart its own symbol and timeframe (1m to 4H, D). Click a chart, then type a symbol in the search box to put it on that chart. The quote, order panel and option chain follow the chart you clicked. Drawings are kept per symbol in your browser, and the layout and symbols are remembered.
+- **Charts and quotes:** search any symbol (stocks, ETFs, indexes such as SPX). Charts refresh about every 15 s.
 - **Stock / ETF orders:** buy, sell, sell short or buy to cover. Types are market, limit, stop and stop-limit, for day, GTC, pre-market or post-market. Each ticket has Preview and Place buttons.
 - **Options:** pick an expiry and the chain shows bid, ask and delta. Click a **bid** to add a sell leg or an **ask** to add a buy leg.
   - With 1 leg, it sends a single option order (market, limit, stop or stop-limit).
