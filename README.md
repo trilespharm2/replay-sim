@@ -177,7 +177,8 @@ Click **📡 Tradier** in the top bar, then paste your **sandbox** access token 
 - **Options:** pick an expiry and the chain shows bid, ask and delta. Click a **bid** to add a sell leg or an **ask** to add a buy leg.
   - With 1 leg, it sends a single option order (market, limit, stop or stop-limit).
   - With 2–4 legs, it sends a **multileg** order (market, debit, credit or even), with a net debit or credit estimated at mid.
-- **Account:** balances, positions (with a close button) and today's orders (with a cancel button).
+- **Account:** balances, positions and today's orders (with a cancel button).
+- **Closing positions:** every position has a **Close** button, and option legs that belong together get a **Close all legs** row. Legs are grouped when they were opened by the same multileg order, or otherwise when they share an underlying. The close dialog lets you untick legs (up to 4), set how many contracts or spreads to close, and pick **Market** or **Limit**. For a limit, enter your price; for spreads, choose credit or debit (it's pre-set from the mid). It shows the mid and natural price, and you can preview with Tradier before sending.
 - Tradier's API doesn't cover futures, forex or metals. Use proxies such as GLD/SLV, UUP/FXE, or SPX/XSP options.
 
 ### New Position panel (OptionAlpha style)

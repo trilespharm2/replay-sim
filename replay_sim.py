@@ -2042,6 +2042,8 @@ body.live #lvSug{position:fixed}   /* the top bar scrolls sideways on small scre
 #lvInt{display:none!important}
 body.live #top .lvTitle{display:none}body.live #top #lvSym{width:110px}body.live #top .lvQuote .k:first-of-type{display:none}
 body.live #top #lvConn{max-width:150px;overflow:hidden;text-overflow:ellipsis}
+#lcLegs table{width:100%;border-collapse:collapse;font-size:12px}#lcLegs td,#lcLegs th{padding:3px 6px;border-bottom:1px solid var(--line);text-align:right}#lcLegs td:first-child,#lcLegs th:first-child,#lcLegs td:nth-child(2),#lcLegs th:nth-child(2){text-align:left}
+tr.lvGrp td{background:var(--panel2);font-weight:600}tr.lvInGrp td:first-child{padding-left:18px}
 .chead .cnote{color:var(--mut);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 body.live .chead .sym{cursor:pointer;text-decoration:underline dotted}
 .lvTop{height:44px;display:flex;align-items:center;gap:6px;padding:0 8px;border-bottom:1px solid var(--line);background:var(--panel);white-space:nowrap;overflow-x:auto}
@@ -2316,6 +2318,16 @@ body.live .chead .sym{cursor:pointer;text-decoration:underline dotted}
   <div class="row"><span id="dlState" class="k" style="flex:1"></span><button id="dlStop" class="hidden">Stop</button><button id="dlLoad" class="hidden">Load now</button><button id="dlClose">Close</button><button class="on" id="dlGo">Download</button></div>
   <pre id="dlLog" style="height:180px;overflow:auto;background:var(--panel2);border:1px solid var(--line);border-radius:4px;padding:6px;font-size:11px;white-space:pre-wrap;margin:6px 0 0"></pre>
   <div class="k">Examples: usa500idxusd (S&amp;P 500), usatechidxusd (Nasdaq 100), usa30idxusd (Dow), xauusd (gold), eurusd. Times are saved in UTC (epoch ms) – the simulator converts to ET.</div>
+</div></div>
+<div id="lcModal" class="modal hidden"><div class="box" style="width:600px;max-width:96vw">
+  <h2 id="lcTitle">Close position</h2>
+  <div id="lcLegs"></div>
+  <div class="row" style="margin-top:8px"><label id="lcQtyL">Quantity</label><input id="lcQty" type="number" min="1" step="1" style="width:90px"><span class="k" id="lcQtyMax"></span></div>
+  <div class="row"><label>Order</label><div class="seg" id="lcType" style="width:200px"><button data-v="market" class="on">Market</button><button data-v="limit">Limit</button></div></div>
+  <div class="row hidden" id="lcPxRow"><label>Limit price</label><input id="lcPx" type="number" step="0.01" min="0" style="width:90px"><select id="lcCD" style="width:auto"><option value="credit">credit – you receive</option><option value="debit">debit – you pay</option></select></div>
+  <div class="k" id="lcEst" style="margin:6px 0"></div>
+  <div class="k" id="lcMsg" style="white-space:pre-wrap;min-height:16px"></div>
+  <div class="row" style="margin-top:8px"><button id="lcPreview">Preview with Tradier</button><span style="flex:1"></span><button id="lcCancel">Cancel</button><button class="on" id="lcSend">Send close order</button></div>
 </div></div>
 <div id="lvKeyModal" class="modal hidden"><div class="box">
   <h2>Connect Tradier sandbox</h2>
@@ -3641,13 +3653,29 @@ async function lvAccount() {
     $('#lvTab').innerHTML = `<table>${rows.map(([k, v]) => `<tr><td>${k}</td><td class="${/P&L/.test(k) ? cls(+v) : ''}">${k === 'Pending orders' ? (v ?? 0) : $f(v == null ? null : +v)}</td></tr>`).join('')}</table>`;
   } else if (LV.tab === 'pos') {
     const ps = arr(((await tr(`${A}/positions`)).positions || {}).position);
-    if (!ps.length) { $('#lvTab').innerHTML = '<div style="padding:10px;color:var(--mut)">No positions.</div>'; return; }
-    const qs = arr(((await tr('markets/quotes', {symbols: ps.map(p => p.symbol).join(',')})).quotes || {}).quote);
-    const last = Object.fromEntries(qs.map(q => [q.symbol, +q.last || 0]));
-    $('#lvTab').innerHTML = `<table><tr><th>Symbol</th><th>Qty</th><th>Cost basis</th><th>Last</th><th>Mkt value</th><th>P&L</th><th></th></tr>${ps.map(p => {
-      const opt = p.symbol.length > 12, mv = (last[p.symbol] || 0) * p.quantity * (opt ? 100 : 1), pl = mv - p.cost_basis;
-      return `<tr><td>${p.symbol}</td><td>${p.quantity}</td><td>${$f(+p.cost_basis)}</td><td>${last[p.symbol] ?? '—'}</td><td>${$f(mv)}</td><td class="${cls(pl)}">${$f(pl)}</td>
-        <td><button data-flat="${p.symbol}" data-q="${p.quantity}">Close</button></td></tr>`; }).join('')}</table>`;
+    if (!ps.length) { LV.pos = {}; $('#lvTab').innerHTML = '<div style="padding:10px;color:var(--mut)">No positions.</div>'; return; }
+    const [qj, oj] = await Promise.all([tr('markets/quotes', {symbols: ps.map(p => p.symbol).join(',')}), tr(`${A}/orders`).catch(() => ({}))]);
+    const Q = Object.fromEntries(arr((qj.quotes || {}).quote).map(q => [q.symbol, q]));
+    LV.pos = Object.fromEntries(ps.map(p => [p.symbol, {sym: p.symbol, q: +p.quantity, opt: isOcc(p.symbol), root: occRoot(p.symbol),
+      bid: +(Q[p.symbol] || {}).bid || 0, ask: +(Q[p.symbol] || {}).ask || 0, last: +(Q[p.symbol] || {}).last || 0, cost: +p.cost_basis}]));
+    // multileg groups: legs opened together by a filled multileg order first, then other option legs on the same underlying
+    const left = new Set(ps.filter(p => isOcc(p.symbol)).map(p => p.symbol)), groups = [];
+    for (const o of arr((oj.orders || {}).order).filter(o => o.class === 'multileg' && o.status === 'filled').sort((a, b) => b.id - a.id)) {
+      const legs = arr(o.leg).filter(l => /_to_open$/.test(l.side || '')).map(l => l.option_symbol);
+      if (legs.length >= 2 && legs.every(x => left.has(x))) { legs.forEach(x => left.delete(x)); groups.push({legs, label: `opened together · order #${o.id}`}); }
+    }
+    const byRoot = {}; [...left].forEach(x => (byRoot[occRoot(x)] = byRoot[occRoot(x)] || []).push(x));
+    Object.values(byRoot).filter(a => a.length >= 2).forEach(a => { a.forEach(x => left.delete(x)); groups.push({legs: a, label: 'same underlying'}); });
+    LV.groups = groups;
+    const mv_ = P => (P.last || 0) * P.q * (P.opt ? 100 : 1), pl_ = P => mv_(P) - P.cost;
+    const row = (P, inGrp) => `<tr class="${inGrp ? 'lvInGrp' : ''}"><td>${P.sym}</td><td>${P.q}</td><td>${$f(P.cost)}</td><td>${P.last || '—'}</td><td>${$f(mv_(P))}</td><td class="${cls(pl_(P))}">${$f(pl_(P))}</td>
+      <td><button data-flat="${P.sym}">Close</button></td></tr>`;
+    let html = '';
+    groups.forEach((g, k) => { const Ps = g.legs.map(x => LV.pos[x]), pl = Ps.reduce((a, P) => a + pl_(P), 0);
+      html += `<tr class="lvGrp"><td>⧉ ${Ps[0].root} · ${g.legs.length}-leg position <span class="k">(${g.label})</span></td><td></td><td></td><td></td><td>${$f(Ps.reduce((a, P) => a + mv_(P), 0))}</td><td class="${cls(pl)}">${$f(pl)}</td>
+        <td><button data-grp="${k}">Close all legs</button></td></tr>` + Ps.map(P => row(P, true)).join(''); });
+    ps.filter(p => !groups.some(g => g.legs.includes(p.symbol))).forEach(p => html += row(LV.pos[p.symbol], false));
+    $('#lvTab').innerHTML = `<table><tr><th>Symbol</th><th>Qty</th><th>Cost basis</th><th>Last</th><th>Mkt value</th><th>P&L</th><th></th></tr>${html}</table>`;
   } else {
     const os = arr(((await tr(`${A}/orders`, {includeTags: 'true'})).orders || {}).order).sort((a, b) => b.id - a.id).slice(0, 60);
     if (!os.length) { $('#lvTab').innerHTML = '<div style="padding:10px;color:var(--mut)">No orders today.</div>'; return; }
@@ -3661,14 +3689,77 @@ async function lvAccount() {
 $('#lvTab').addEventListener('click', async e => {
   const t = e.target;
   if (t.dataset.cx) { try { await api('/api/tr/cancel', {id: t.dataset.cx}); lvMsg(`Order ${t.dataset.cx} cancel sent.`); } catch (err) { lvMsg(err.message, true); } lvAccount(); }
-  if (t.dataset.flat) {
-    const sym = t.dataset.flat, q = +t.dataset.q, opt = sym.length > 12;
-    if (!confirm(`Send a market order to close ${Math.abs(q)} ${sym} (sandbox)?`)) return;
-    const body = opt ? {class: 'option', symbol: sym.replace(/\d{6}[CP]\d{8}$/, ''), option_symbol: sym, side: q > 0 ? 'sell_to_close' : 'buy_to_close', quantity: Math.abs(q), type: 'market', duration: 'day'}
-                     : {class: 'equity', symbol: sym, side: q > 0 ? 'sell' : 'buy_to_cover', quantity: Math.abs(q), type: 'market', duration: 'day'};
-    lvSend(body, false);
-  }
+  if (t.dataset.flat) lcOpen([t.dataset.flat]);
+  if (t.dataset.grp) lcOpen(LV.groups[+t.dataset.grp].legs);
 });
+
+// ---------- close dialog: one leg, or several option legs as one multileg order; market or limit
+const isOcc = x => /\d{6}[CP]\d{8}$/.test(x || ''), occRoot = x => isOcc(x) ? x.replace(/\d{6}[CP]\d{8}$/, '') : x;
+const gcd = (a, b) => b ? gcd(b, a % b) : a;
+let LC = null;
+function lcOpen(syms) {
+  LC = {legs: syms.map(x => Object.assign({on: true}, LV.pos[x])), pxSet: false};
+  $('#lcQty').value = ''; $('#lcPx').value = ''; $('#lcMsg').textContent = '';
+  $$('#lcType button').forEach(b => b.classList.toggle('on', b.dataset.v === 'market'));
+  $('#lcModal').classList.remove('hidden'); lcRender();
+}
+const lcSel = () => LC.legs.filter(l => l.on);
+function lcCalc() {
+  const L = lcSel(), N = L.length ? L.map(l => Math.abs(l.q)).reduce(gcd) : 0, qty = Math.min(N, Math.max(1, Math.floor(+$('#lcQty').value || N)));
+  const mid = l => l.bid && l.ask ? (l.bid + l.ask) / 2 : l.last;
+  // per 1 unit (spread): + = you receive (credit), - = you pay (debit). Long legs are sold, short legs are bought back.
+  const net = L.reduce((a, l) => a + l.q / N * mid(l), 0), nat = L.reduce((a, l) => a + (l.q > 0 ? l.q / N * l.bid : l.q / N * l.ask), 0);
+  return {L, N, qty, net, nat, multi: L.length > 1, mult: L.some(l => l.opt) ? 100 : 1};
+}
+function lcRender() {
+  $('#lcMsg').textContent = '';
+  const C = lcCalc(), {L, N, multi} = C, lim = seg('lcType') === 'limit';
+  $('#lcTitle').textContent = LC.legs.length > 1 ? `Close ${occRoot(LC.legs[0].sym)} multileg position` : `Close ${LC.legs[0].sym}`;
+  $('#lcLegs').innerHTML = `<table><tr>${LC.legs.length > 1 ? '<th></th>' : ''}<th>Leg</th><th>Position</th><th>Closing order</th><th>Bid</th><th>Ask</th></tr>${LC.legs.map((l, i) =>
+    `<tr>${LC.legs.length > 1 ? `<td><input type="checkbox" data-lc="${i}" ${l.on ? 'checked' : ''}></td>` : ''}<td>${l.sym}</td><td>${l.q}</td>
+     <td>${l.on ? `${l.opt ? (l.q > 0 ? 'sell to close' : 'buy to close') : (l.q > 0 ? 'sell' : 'buy to cover')} ${N ? Math.abs(l.q) / N * C.qty : ''}` : '—'}</td><td>${l.bid || '—'}</td><td>${l.ask || '—'}</td></tr>`).join('')}</table>`;
+  $$('#lcLegs [data-lc]').forEach(b => b.onchange = () => { LC.legs[+b.dataset.lc].on = b.checked; LC.pxSet = false; lcRender(); });
+  $('#lcQtyL').textContent = multi ? 'Spreads' : (L[0]?.opt ? 'Contracts' : 'Shares');
+  $('#lcQty').max = N; if (!$('#lcQty').value || +$('#lcQty').value > N) $('#lcQty').value = N || '';
+  $('#lcQtyMax').textContent = N ? `of ${N}` + (multi ? ` (legs closed in ratio ${L.map(l => Math.abs(l.q) / N).join(':')})` : '') : '';
+  $('#lcPxRow').classList.toggle('hidden', !lim); $('#lcCD').classList.toggle('hidden', !multi);
+  if (lim && !LC.pxSet && L.length) { $('#lcPx').value = Math.abs(multi ? C.net : (C.net / (L[0].q / N))).toFixed(2); $('#lcCD').value = C.net >= 0 ? 'credit' : 'debit'; LC.pxSet = true; }
+  const err = !L.length ? 'Pick at least one leg.' : L.length > 4 ? 'Tradier allows at most 4 legs in one multileg order – untick some legs.'
+    : multi && L.some(l => !l.opt) ? 'Multileg closes are for option legs only.' : multi && new Set(L.map(l => occRoot(l.sym))).size > 1 ? 'All legs must be on the same underlying.' : '';
+  const cd = v => `$${Math.abs(v).toFixed(2)} ${v >= 0 ? 'credit' : 'debit'}`;
+  $('#lcEst').innerHTML = err ? `<span class="neg">${err}</span>` : multi
+    ? `Per spread: mid ${cd(C.net)} · natural ${cd(C.nat)}. Total at mid ≈ ${$f(C.net * C.mult * C.qty)} (${C.net >= 0 ? 'you receive' : 'you pay'}).`
+    : `Mid ${(C.net / (L[0].q / N)).toFixed(2)} · bid ${L[0].bid || '—'} · ask ${L[0].ask || '—'}`;
+  $('#lcSend').disabled = $('#lcPreview').disabled = !!err;
+}
+function lcBody() {
+  const C = lcCalc(), {L, N, qty, multi} = C, lim = seg('lcType') === 'limit', px = +$('#lcPx').value;
+  if (lim && !(px > 0)) throw new Error('Enter a limit price above $0.00, or choose Market.');
+  if (!multi) {
+    const l = L[0], n = Math.abs(l.q) / N * qty, t = lim ? 'limit' : 'market', price = lim ? px.toFixed(2) : '';
+    return l.opt ? {class: 'option', symbol: l.root, option_symbol: l.sym, side: l.q > 0 ? 'sell_to_close' : 'buy_to_close', quantity: n, type: t, duration: 'day', price}
+                 : {class: 'equity', symbol: l.sym, side: l.q > 0 ? 'sell' : 'buy_to_cover', quantity: n, type: t, duration: 'day', price};
+  }
+  const b = {class: 'multileg', symbol: L[0].root, type: lim ? $('#lcCD').value : 'market', duration: 'day', price: lim ? px.toFixed(2) : ''};
+  L.forEach((l, i) => { b[`option_symbol[${i}]`] = l.sym; b[`side[${i}]`] = l.q > 0 ? 'sell_to_close' : 'buy_to_close'; b[`quantity[${i}]`] = Math.abs(l.q) / N * qty; });
+  return b;
+}
+async function lcSend(preview) {
+  let body; try { body = lcBody(); } catch (e) { $('#lcMsg').textContent = e.message; return; }
+  if (!preview) {
+    const C = lcCalc(), what = C.multi ? `${C.qty} × ${C.L.length}-leg ${C.L[0].root} spread` : `${body.quantity} ${C.L[0].sym}`;
+    if (!confirm(`Send to the Tradier sandbox: close ${what} at ${body.type === 'market' ? 'market' : `${body.type} ${body.price}`}?`)) return;
+  }
+  $('#lcMsg').textContent = preview ? 'Previewing…' : 'Sending…';
+  try {
+    const o = await lvSend(body, preview);
+    if (preview) $('#lcMsg').textContent = $('#lvMsg').textContent; else $('#lcModal').classList.add('hidden');
+  } catch (e) { $('#lcMsg').textContent = e.message; }
+}
+$$('#lcType button').forEach(b => b.onclick = () => { $$('#lcType button').forEach(x => x.classList.toggle('on', x === b)); lcRender(); });
+$('#lcQty').oninput = lcRender; $('#lcPx').oninput = () => { LC.pxSet = true; };
+$('#lcPreview').onclick = () => lcSend(true); $('#lcSend').onclick = () => lcSend(false);
+$('#lcCancel').onclick = () => $('#lcModal').classList.add('hidden');
 $$('.lvAcct .tabs [data-lt]').forEach(b => b.onclick = () => { LV.tab = b.dataset.lt; $$('.lvAcct .tabs [data-lt]').forEach(x => x.classList.toggle('on', x === b)); lvAccount().catch(e => lvMsg(e.message, true)); });
 
 // ---------- symbol search
