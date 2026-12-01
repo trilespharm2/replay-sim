@@ -169,7 +169,7 @@ Use the ƒ tool (or press F) and drag from one swing to the other. The default l
 - Orders still fill on every minute of data in both modes.
 
 ## 📡 Tradier (sandbox live trading)
-Click **📡 Tradier** in the top bar, then paste your **sandbox** access token (Tradier → API Access). The token is saved only on this computer in `tradier_config.json`; you can also set the `TRADIER_TOKEN` environment variable instead. Orders go to Tradier's paper-trading sandbox, and its market data is delayed.
+Click **📡 Tradier** in the top bar, then paste your **sandbox** access token (Tradier → API Access). The token is saved only on this computer in `tradier_config.json`. Instead, you can set environment variables (on Replit: **Secrets**): `TRADIER_TOKEN` (sandbox token), optional `TRADIER_DATA_TOKEN` (production token, real-time quotes only) and optional `TRADIER_ACCOUNT`. Environment variables take priority over the saved file. Orders go to Tradier's paper-trading sandbox, and its market data is delayed.
 - **Same chart tools as the replay:** drawing tools, Indicators, Markers, Day H/L, light/dark and ⚙ Chart settings all work on the live charts. ICT levels and ETH/RTH are replay-only.
 - **Several symbols at once:** pick a layout (1, 2 side by side, 2 stacked, 1+2 or 4) and give each chart its own symbol and timeframe (1m to 4H, D). Click a chart, then type a symbol in the search box to put it on that chart. The quote, order panel and option chain follow the chart you clicked. Drawings are kept per symbol in your browser, and the layout and symbols are remembered.
 - **Charts and quotes:** search any symbol (stocks, ETFs, indexes such as SPX). Charts refresh about every 15 s.

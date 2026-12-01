@@ -1333,10 +1333,23 @@ def tr_load():
             TR.update(token=js.get("token"), account=js.get("account"), data_token=js.get("data_token"))
     except Exception:
         pass
-    if os.environ.get("TRADIER_TOKEN"):
-        TR["token"] = os.environ["TRADIER_TOKEN"]
-    if os.environ.get("TRADIER_ACCOUNT"):
-        TR["account"] = os.environ["TRADIER_ACCOUNT"]
+    # Environment variables (e.g. Replit Secrets) win over the saved file
+    env_tok = os.environ.get("TRADIER_TOKEN", "").strip()
+    if env_tok:
+        if env_tok != TR.get("token"):
+            TR["account"] = None                    # the saved account belonged to another token – look it up again
+        TR["token"] = env_tok
+    if os.environ.get("TRADIER_DATA_TOKEN", "").strip():
+        TR["data_token"] = os.environ["TRADIER_DATA_TOKEN"].strip()
+    if os.environ.get("TRADIER_ACCOUNT", "").strip():
+        TR["account"] = os.environ["TRADIER_ACCOUNT"].strip()
+    if TR["token"] and not TR["account"]:
+        try:
+            js = tr_req("GET", "user/profile")
+            TR["accounts"] = [a.get("account_number") for a in _arr((js.get("profile") or {}).get("account"))]
+            TR["account"] = TR["accounts"][0] if TR["accounts"] else None
+        except Exception as ex:
+            print(f"  ! Tradier: could not look up the account for TRADIER_TOKEN ({ex})")
 
 
 def tr_req(method, path, params=None):
@@ -1363,6 +1376,9 @@ def tr_req(method, path, params=None):
             break
         except HTTPError as e:
             msg = e.read()[:400].decode("utf-8", "ignore")
+            if "Unauthorized Account" in msg:
+                msg += (" – Tradier accepts the token but won't let it read this account. Regenerate the sandbox token "
+                        "(Tradier → API Access) and connect again; if it keeps happening, it's on Tradier's side – contact Tradier support.")
             raise ValueError(f"Tradier {e.code}: {msg or e.reason}") from None
         except (URLError, OSError) as e:
             if attempt == 0:
