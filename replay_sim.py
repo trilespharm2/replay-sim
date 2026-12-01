@@ -1485,6 +1485,154 @@ def tr_bars_tf(symbol, tf):
     return out
 
 
+# ============================================================ Tradier close rules (checked on the server, so they work with the browser closed)
+RULES_FILE = os.path.join(HERE if os.access(HERE, os.W_OK) else os.getcwd(), "tradier_rules.json")
+RULES = dict(list=[], lock=threading.Lock(), last_check=None, last_error="")
+OCC_RE = re.compile(r"\d{6}[CP]\d{8}$")
+
+
+def _occ_root(sym):
+    return OCC_RE.sub("", sym) if OCC_RE.search(sym or "") else sym
+
+
+def rules_load():
+    try:
+        if os.path.exists(RULES_FILE):
+            RULES["list"] = json.load(open(RULES_FILE)).get("rules", [])
+    except Exception as ex:
+        print("  ! could not read", RULES_FILE, ex)
+
+
+def rules_save():
+    try:
+        tmp = RULES_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(dict(rules=RULES["list"]), f, indent=1)
+        os.replace(tmp, RULES_FILE)
+    except Exception as ex:
+        print("  ! could not save", RULES_FILE, ex)
+
+
+def _now_et():
+    return pd.Timestamp.now(tz=ET).tz_localize(None)
+
+
+def rule_upsert(b):
+    legs = [dict(sym=str(l["sym"]).upper(), q=float(l["q"])) for l in (b.get("legs") or [])]
+    if not legs:
+        raise ValueError("A rule needs at least one position.")
+    if len(legs) > 4:
+        raise ValueError("Tradier closes at most 4 legs in one order.")
+    if len(legs) > 1 and (any(not OCC_RE.search(l["sym"]) for l in legs) or len({_occ_root(l["sym"]) for l in legs}) > 1):
+        raise ValueError("Multileg rules are for option legs on one underlying.")
+    num = lambda k: (None if b.get(k) in (None, "") else float(b[k]))
+    c = dict(tp=num("tp"), sl=num("sl"), und_above=num("und_above"), und_below=num("und_below"), close_at=None)
+    if c["sl"] is not None:
+        c["sl"] = abs(c["sl"])
+    if b.get("hold_min") not in (None, ""):
+        c["close_at"] = (_now_et() + pd.Timedelta(minutes=float(b["hold_min"]))).strftime("%Y-%m-%dT%H:%M")
+    elif b.get("close_at"):
+        c["close_at"] = pd.Timestamp(b["close_at"]).strftime("%Y-%m-%dT%H:%M")
+    if all(v is None for v in c.values()):
+        raise ValueError("Set at least one condition.")
+    o = dict(type=b.get("order_type") or "market", price=num("price"), cd=b.get("cd") or "credit")
+    if o["type"] == "limit" and not (o["price"] or 0) > 0:
+        raise ValueError("Enter a limit price above $0.00, or choose Market.")
+    with RULES["lock"]:
+        r = next((x for x in RULES["list"] if x["id"] == b.get("id")), None)
+        if r is None:
+            r = dict(id=f"r{int(time.time() * 1000)}", created=_now_et().strftime("%Y-%m-%dT%H:%M"))
+            RULES["list"].append(r)
+        r.update(account=TR["account"], legs=legs, root=_occ_root(legs[0]["sym"]), cond=c, order=o, status="active", msg="", fired=None, order_id=None)
+        rules_save()
+    return r
+
+
+def rule_delete(rid):
+    with RULES["lock"]:
+        RULES["list"] = [x for x in RULES["list"] if x["id"] != rid]
+        rules_save()
+
+
+def _close_body(legs, o):
+    """legs: [{sym, q}] signed quantities to close."""
+    if len(legs) == 1:
+        l = legs[0]; opt = bool(OCC_RE.search(l["sym"])); n = int(abs(l["q"]))
+        b = dict(**{"class": "option" if opt else "equity"}, symbol=_occ_root(l["sym"]), quantity=n, duration="day")
+        if opt:
+            b.update(option_symbol=l["sym"], side="sell_to_close" if l["q"] > 0 else "buy_to_close")
+        else:
+            b.update(side="sell" if l["q"] > 0 else "buy_to_cover")
+        b["type"] = "limit" if o["type"] == "limit" else "market"
+        if b["type"] == "limit":
+            b["price"] = f"{o['price']:.2f}"
+        return b
+    b = {"class": "multileg", "symbol": _occ_root(legs[0]["sym"]), "duration": "day",
+         "type": (o.get("cd") or "credit") if o["type"] == "limit" else "market"}
+    if o["type"] == "limit":
+        b["price"] = f"{o['price']:.2f}"
+    for i, l in enumerate(legs):
+        b[f"option_symbol[{i}]"] = l["sym"]; b[f"side[{i}]"] = "sell_to_close" if l["q"] > 0 else "buy_to_close"; b[f"quantity[{i}]"] = int(abs(l["q"]))
+    return b
+
+
+def rules_check():
+    act = [r for r in RULES["list"] if r["status"] == "active" and r.get("account") == TR["account"]]
+    if not act or not TR["token"] or not TR["account"]:
+        return
+    pos = {p["symbol"]: p for p in _arr(((tr_req("GET", f"accounts/{TR['account']}/positions") or {}).get("positions") or {}).get("position"))}
+    syms = sorted({l["sym"] for r in act for l in r["legs"]} | {r["root"] for r in act})
+    Q = {q.get("symbol"): q for q in _arr(((tr_req("GET", "markets/quotes", dict(symbols=",".join(syms))) or {}).get("quotes") or {}).get("quote"))}
+    mid = lambda q: ((float(q["bid"]) + float(q["ask"])) / 2) if q.get("bid") and q.get("ask") else float(q.get("last") or 0)
+    now = _now_et()
+    for r in act:
+        live = []
+        for l in r["legs"]:
+            p = pos.get(l["sym"])
+            if not p or float(p["quantity"]) * l["q"] <= 0:
+                continue
+            live.append(dict(sym=l["sym"], q=(1 if l["q"] > 0 else -1) * min(abs(float(p["quantity"])), abs(l["q"])), cost=float(p["cost_basis"]) * min(1, abs(l["q"]) / abs(float(p["quantity"])))))
+        if len(live) < len(r["legs"]):
+            with RULES["lock"]:
+                r.update(status="done", msg="Position no longer open – rule switched off.", fired=now.strftime("%Y-%m-%dT%H:%M")); rules_save()
+            continue
+        pl = sum(mid(Q.get(l["sym"], {})) * l["q"] * (100 if OCC_RE.search(l["sym"]) else 1) - l["cost"] for l in live)
+        und = float((Q.get(r["root"]) or {}).get("last") or 0)
+        c, why = r["cond"], []
+        if c.get("tp") is not None and pl >= c["tp"]: why.append(f"take profit (P&L ${pl:,.2f} ≥ ${c['tp']:,.2f})")
+        if c.get("sl") is not None and pl <= -c["sl"]: why.append(f"stop loss (P&L ${pl:,.2f} ≤ -${c['sl']:,.2f})")
+        if c.get("und_above") is not None and und and und >= c["und_above"]: why.append(f"{r['root']} {und:g} ≥ {c['und_above']:g}")
+        if c.get("und_below") is not None and und and und <= c["und_below"]: why.append(f"{r['root']} {und:g} ≤ {c['und_below']:g}")
+        if c.get("close_at") and now >= pd.Timestamp(c["close_at"]): why.append(f"time reached ({c['close_at'].replace('T', ' ')} ET)")
+        r["pl"], r["und"] = round(pl, 2), und
+        if not why:
+            continue
+        with RULES["lock"]:
+            r.update(status="sending", fired=now.strftime("%Y-%m-%dT%H:%M"), msg="Triggered: " + "; ".join(why)); rules_save()
+        try:
+            js = tr_req("POST", f"accounts/{TR['account']}/orders", _close_body(live, r["order"]))
+            o = js.get("order") or {}
+            with RULES["lock"]:
+                r.update(status="sent", order_id=o.get("id"), msg=r["msg"] + f" → close order #{o.get('id')} {o.get('status', '')}"); rules_save()
+            print(f"  ✓ Close rule {r['id']} fired: {r['msg']}")
+        except Exception as ex:
+            with RULES["lock"]:
+                r.update(status="failed", msg=r["msg"] + f" → order failed: {ex}"); rules_save()
+            print(f"  ! Close rule {r['id']} failed: {ex}")
+
+
+def rules_loop():
+    while True:
+        time.sleep(5 if TR.get("data_token") else 10)
+        try:
+            rules_check()
+            RULES["last_check"], RULES["last_error"] = _now_et().strftime("%Y-%m-%d %H:%M:%S"), ""
+        except Exception as ex:
+            if str(ex) != RULES["last_error"]:
+                print(f"  ! Close rules check: {ex}")
+            RULES["last_error"] = str(ex)
+
+
 # ============================================================ Dukascopy 1-minute downloader (uses the dukascopy-node CLI)
 DL = dict(state="idle", log=[], proc=None, target=None, msg="", rows_new=0, rows_total=0, overwritten=0)
 
@@ -1783,6 +1931,8 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, dict(files=data_files()))
             if u.path == "/api/data/status":
                 return self._send(200, {k: DL[k] for k in ("state", "log", "target", "msg", "rows_new", "rows_total", "overwritten")})
+            if u.path == "/api/tr/rules":
+                return self._send(200, dict(rules=RULES["list"], last_check=RULES["last_check"], last_error=RULES["last_error"]))
             if u.path == "/api/tr/status":
                 return self._send(200, dict(connected=bool(TR["token"]), account=TR["account"], accounts=TR["accounts"] or ([TR["account"]] if TR["account"] else []),
                                             sandbox="sandbox" in TR["base"], realtime=bool(TR.get("data_token"))))
@@ -1856,6 +2006,13 @@ class H(BaseHTTPRequestHandler):
                     raise ValueError("Not connected")
                 prm = {k: b.get(k) for k in ("type", "duration", "price", "stop") if b.get(k) not in (None, "")}
                 return self._send(200, tr_req("PUT", f"accounts/{TR['account']}/orders/{int(b['id'])}", prm))
+            if u.path == "/api/tr/rules/save":
+                if not TR["account"]:
+                    raise ValueError("Not connected")
+                return self._send(200, dict(rule=rule_upsert(b)))
+            if u.path == "/api/tr/rules/delete":
+                rule_delete(b.get("id"))
+                return self._send(200, dict(ok=True))
             if u.path == "/api/tr/cancel":
                 if not TR["account"]:
                     raise ValueError("Not connected")
@@ -2287,7 +2444,7 @@ body.live .chead .sym{cursor:pointer;text-decoration:underline dotted}
     <div class="lvLeft">
       <div id="lvChart"><div class="chartBtns"><button class="cbReset" title="Reset chart: auto-scale and jump to latest (Alt+R)">⟲</button><button class="cbLatest" title="Scroll to latest bar">»</button></div><div id="lvNote"></div></div>
       <div class="lvAcct">
-        <div class="tabs"><button data-lt="bal" class="on">Balances</button><button data-lt="pos">Positions</button><button data-lt="ord">Orders</button>
+        <div class="tabs"><button data-lt="bal" class="on">Balances</button><button data-lt="pos">Positions</button><button data-lt="ord">Orders</button><button data-lt="rules">Close rules</button>
           <span class="k" style="margin-left:auto">Sandbox = paper money · Tradier sandbox data is 15-min delayed (real-time needs a production token)</span><button class="colBtn" data-col="lvacct" data-name="Account panel"></button></div>
         <div id="lvTab"></div>
       </div>
@@ -2344,6 +2501,23 @@ body.live .chead .sym{cursor:pointer;text-decoration:underline dotted}
   <div class="k" id="lcEst" style="margin:6px 0"></div>
   <div class="k" id="lcMsg" style="white-space:pre-wrap;min-height:16px"></div>
   <div class="row" style="margin-top:8px"><button id="lcPreview">Preview with Tradier</button><span style="flex:1"></span><button id="lcCancel">Cancel</button><button class="on" id="lcSend">Send close order</button></div>
+</div></div>
+<div id="rlModal" class="modal hidden"><div class="box" style="width:560px;max-width:96vw">
+  <h2 id="rlTitle">Close rule</h2>
+  <div class="k" id="rlNow" style="margin-bottom:8px"></div>
+  <div class="k" style="margin-bottom:6px">Fill in any conditions you want – the position is closed as soon as <b>one</b> of them is met. Leave a box empty to skip it.</div>
+  <div class="row"><label style="width:190px">Take profit when P&amp;L ≥ $</label><input id="rlTp" type="number" step="1" min="0" style="width:110px"></div>
+  <div class="row"><label style="width:190px">Stop loss when P&amp;L ≤ −$</label><input id="rlSl" type="number" step="1" min="0" style="width:110px"></div>
+  <div class="row"><label style="width:190px" id="rlUaL">Close if price rises to ≥</label><input id="rlUa" type="number" step="0.01" style="width:110px"></div>
+  <div class="row"><label style="width:190px" id="rlUbL">Close if price falls to ≤</label><input id="rlUb" type="number" step="0.01" style="width:110px"></div>
+  <div class="row"><label style="width:190px">Time</label><select id="rlTime" style="width:auto"><option value="">no time limit</option><option value="hold">hold for …</option><option value="at">close at date/time (ET)</option></select>
+    <span id="rlHoldBox" class="hidden"><input id="rlHoldN" type="number" min="1" step="1" style="width:70px"><select id="rlHoldU" style="width:auto"><option value="1">minutes</option><option value="60" selected>hours</option><option value="1440">days</option></select></span>
+    <input id="rlAt" type="datetime-local" class="hidden" style="width:auto"></div>
+  <div class="row"><label style="width:190px">Close with</label><div class="seg" id="rlType" style="width:180px"><button data-v="market" class="on">Market</button><button data-v="limit">Limit</button></div></div>
+  <div class="row hidden" id="rlPxRow"><label style="width:190px">Limit price</label><input id="rlPx" type="number" step="0.01" min="0" style="width:110px"><select id="rlCD" style="width:auto"><option value="credit">credit – you receive</option><option value="debit">debit – you pay</option></select></div>
+  <div class="k" style="margin-top:6px">Checked by the app's server every 5–10 s while it is running (also with this page closed). Orders are day orders, so a rule that fires while the market is closed may be rejected or wait for the open.</div>
+  <div class="k neg" id="rlMsg" style="min-height:16px;margin-top:6px"></div>
+  <div class="row" style="margin-top:8px"><button id="rlDel" class="hidden">Delete rule</button><span style="flex:1"></span><button id="rlCancel">Cancel</button><button class="on" id="rlSave">Save rule</button></div>
 </div></div>
 <div id="lvKeyModal" class="modal hidden"><div class="box">
   <h2>Connect Tradier sandbox</h2>
@@ -3670,7 +3844,8 @@ async function lvAccount() {
   } else if (LV.tab === 'pos') {
     const ps = arr(((await tr(`${A}/positions`)).positions || {}).position);
     if (!ps.length) { LV.pos = {}; $('#lvTab').innerHTML = '<div style="padding:10px;color:var(--mut)">No positions.</div>'; return; }
-    const [qj, oj] = await Promise.all([tr('markets/quotes', {symbols: ps.map(p => p.symbol).join(',')}), tr(`${A}/orders`).catch(() => ({}))]);
+    const [qj, oj, rj] = await Promise.all([tr('markets/quotes', {symbols: ps.map(p => p.symbol).join(',')}), tr(`${A}/orders`).catch(() => ({})), api('/api/tr/rules').catch(() => ({rules: []}))]);
+    LV.rules = rj.rules || [];
     const Q = Object.fromEntries(arr((qj.quotes || {}).quote).map(q => [q.symbol, q]));
     LV.pos = Object.fromEntries(ps.map(p => [p.symbol, {sym: p.symbol, q: +p.quantity, opt: isOcc(p.symbol), root: occRoot(p.symbol),
       bid: +(Q[p.symbol] || {}).bid || 0, ask: +(Q[p.symbol] || {}).ask || 0, last: +(Q[p.symbol] || {}).last || 0, cost: +p.cost_basis}]));
@@ -3685,13 +3860,24 @@ async function lvAccount() {
     LV.groups = groups;
     const mv_ = P => (P.last || 0) * P.q * (P.opt ? 100 : 1), pl_ = P => mv_(P) - P.cost;
     const row = (P, inGrp) => `<tr class="${inGrp ? 'lvInGrp' : ''}"><td>${P.sym}</td><td>${P.q}</td><td>${$f(P.cost)}</td><td>${P.last || '—'}</td><td>${$f(mv_(P))}</td><td class="${cls(pl_(P))}">${$f(pl_(P))}</td>
-      <td><button data-flat="${P.sym}">Close</button></td></tr>`;
+      <td style="white-space:nowrap">${rlBtn([P.sym])}<button data-flat="${P.sym}">Close</button></td></tr>`;
     let html = '';
     groups.forEach((g, k) => { const Ps = g.legs.map(x => LV.pos[x]), pl = Ps.reduce((a, P) => a + pl_(P), 0);
       html += `<tr class="lvGrp"><td>⧉ ${Ps[0].root} · ${g.legs.length}-leg position <span class="k">(${g.label})</span></td><td></td><td></td><td></td><td>${$f(Ps.reduce((a, P) => a + mv_(P), 0))}</td><td class="${cls(pl)}">${$f(pl)}</td>
-        <td><button data-grp="${k}">Close all legs</button></td></tr>` + Ps.map(P => row(P, true)).join(''); });
+        <td style="white-space:nowrap">${rlBtn(g.legs)}<button data-grp="${k}">Close all legs</button></td></tr>` + Ps.map(P => row(P, true)).join(''); });
     ps.filter(p => !groups.some(g => g.legs.includes(p.symbol))).forEach(p => html += row(LV.pos[p.symbol], false));
     $('#lvTab').innerHTML = `<table><tr><th>Symbol</th><th>Qty</th><th>Cost basis</th><th>Last</th><th>Mkt value</th><th>P&L</th><th></th></tr>${html}</table>`;
+  } else if (LV.tab === 'rules') {
+    const j = await api('/api/tr/rules'); LV.rules = j.rules || [];
+    const R = LV.rules.filter(r => r.account === LV.acct).slice().reverse();
+    if (!R.length) { $('#lvTab').innerHTML = '<div style="padding:10px;color:var(--mut)">No close rules yet. Add one with ⏱ on the Positions tab.</div>'; return; }
+    const cond = r => { const c = r.cond, o = []; if (c.tp != null) o.push(`TP P&L ≥ $${c.tp}`); if (c.sl != null) o.push(`SL P&L ≤ −$${c.sl}`);
+      if (c.und_above != null) o.push(`${r.root} ≥ ${c.und_above}`); if (c.und_below != null) o.push(`${r.root} ≤ ${c.und_below}`); if (c.close_at) o.push(`at ${c.close_at.replace('T', ' ')} ET`); return o.join(' · '); };
+    $('#lvTab').innerHTML = `<div class="k" style="padding:4px 8px">Server check: ${j.last_check ? 'last ' + j.last_check + ' ET' : 'waiting…'}${j.last_error ? ` · <span class="neg">${j.last_error}</span>` : ''}</div>
+      <table><tr><th>Position</th><th>Conditions</th><th>Close with</th><th>Status</th><th>P&L now</th><th></th></tr>${R.map(r => `<tr><td style="text-align:left">${r.legs.map(l => `${l.q} ${l.sym}`).join('<br>')}</td>
+      <td style="text-align:left">${cond(r)}</td><td>${r.order.type === 'limit' ? `limit ${r.order.price}${r.legs.length > 1 ? ' ' + r.order.cd : ''}` : 'market'}</td>
+      <td style="text-align:left;white-space:normal;max-width:280px"><b class="${r.status === 'failed' ? 'neg' : r.status === 'active' ? 'pos' : ''}">${r.status}</b>${r.msg ? `<div class="k">${r.msg}</div>` : ''}</td>
+      <td>${r.pl != null ? $f(r.pl) : '—'}</td><td style="white-space:nowrap">${r.status === 'active' ? `<button data-rledit="${r.id}">Edit</button>` : ''}<button data-rldel="${r.id}">Delete</button></td></tr>`).join('')}</table>`;
   } else {
     const os = arr(((await tr(`${A}/orders`, {includeTags: 'true'})).orders || {}).order).sort((a, b) => b.id - a.id).slice(0, 60);
     if (!os.length) { $('#lvTab').innerHTML = '<div style="padding:10px;color:var(--mut)">No orders today.</div>'; return; }
@@ -3705,11 +3891,51 @@ async function lvAccount() {
 $('#lvTab').addEventListener('click', async e => {
   const t = e.target;
   if (t.dataset.cx) { try { await api('/api/tr/cancel', {id: t.dataset.cx}); lvMsg(`Order ${t.dataset.cx} cancel sent.`); } catch (err) { lvMsg(err.message, true); } lvAccount(); }
+  if (t.dataset.rule) rlOpen(JSON.parse(t.dataset.rule));
+  if (t.dataset.rledit) { const r = LV.rules.find(x => x.id === t.dataset.rledit); if (r) rlOpen(r.legs.map(l => l.sym), r); }
+  if (t.dataset.rldel) { if (confirm('Delete this close rule?')) { await api('/api/tr/rules/delete', {id: t.dataset.rldel}); lvAccount(); } }
   if (t.dataset.flat) lcOpen([t.dataset.flat]);
   if (t.dataset.grp) lcOpen(LV.groups[+t.dataset.grp].legs);
 });
 
 // ---------- close dialog: one leg, or several option legs as one multileg order; market or limit
+// ---------- close rules (take profit / stop loss / price level / time) – stored and checked on the server
+const rlKey = syms => syms.slice().sort().join(',');
+const rlFind = syms => (LV.rules || []).find(r => r.status === 'active' && r.account === LV.acct && rlKey(r.legs.map(l => l.sym)) === rlKey(syms));
+const rlBtn = syms => { const r = rlFind(syms); return `<button data-rule='${JSON.stringify(syms)}' title="${r ? 'Active close rule – click to edit' : 'Add a close rule (take profit, stop loss, price level, time)'}"${r ? ' class="on"' : ''}>⏱${r ? ' rule' : ''}</button>`; };
+let RL = null;
+function rlOpen(syms, rule) {
+  rule = rule || rlFind(syms);
+  const P = syms.map(x => LV.pos[x]).filter(Boolean); if (!P.length) return toast('Position not loaded – open the Positions tab first.');
+  RL = {syms, rule, P, multi: P.length > 1};
+  const root = P[0].root, mid = l => l.bid && l.ask ? (l.bid + l.ask) / 2 : l.last;
+  const pl = P.reduce((a, l) => a + mid(l) * l.q * (l.opt ? 100 : 1) - l.cost, 0);
+  $('#rlTitle').textContent = `Close rule · ${RL.multi ? `${root} ${P.length}-leg position` : P[0].sym}`;
+  $('#rlNow').innerHTML = `${P.map(l => `${l.q} ${l.sym}`).join(' · ')}<br>P&L now (at mid): <b class="${pl >= 0 ? 'pos' : 'neg'}">${$f(pl)}</b>` + (LV.quote && LV.quote.symbol === root ? ` · ${root} last ${LV.quote.last}` : '');
+  $('#rlUaL').textContent = `Close if ${root} rises to ≥`; $('#rlUbL').textContent = `Close if ${root} falls to ≤`;
+  const c = rule ? rule.cond : {}, o = rule ? rule.order : {type: 'market'};
+  $('#rlTp').value = c.tp ?? ''; $('#rlSl').value = c.sl ?? ''; $('#rlUa').value = c.und_above ?? ''; $('#rlUb').value = c.und_below ?? '';
+  $('#rlTime').value = c.close_at ? 'at' : ''; $('#rlAt').value = c.close_at || ''; $('#rlHoldN').value = '';
+  $$('#rlType button').forEach(b => b.classList.toggle('on', b.dataset.v === (o.type || 'market'))); $('#rlPx').value = o.price ?? ''; $('#rlCD').value = o.cd || 'credit';
+  $('#rlDel').classList.toggle('hidden', !rule); $('#rlMsg').textContent = '';
+  rlSync(); $('#rlModal').classList.remove('hidden');
+}
+function rlSync() {
+  const tm = $('#rlTime').value; $('#rlHoldBox').classList.toggle('hidden', tm !== 'hold'); $('#rlAt').classList.toggle('hidden', tm !== 'at');
+  const lim = seg('rlType') === 'limit'; $('#rlPxRow').classList.toggle('hidden', !lim); $('#rlCD').classList.toggle('hidden', !RL?.multi);
+}
+$('#rlTime').onchange = rlSync;
+$$('#rlType button').forEach(b => b.onclick = () => { $$('#rlType button').forEach(x => x.classList.toggle('on', x === b)); rlSync(); });
+$('#rlCancel').onclick = () => $('#rlModal').classList.add('hidden');
+$('#rlDel').onclick = async () => { await api('/api/tr/rules/delete', {id: RL.rule.id}); $('#rlModal').classList.add('hidden'); lvAccount(); };
+$('#rlSave').onclick = async () => {
+  const tm = $('#rlTime').value, b = {id: RL.rule?.id, legs: RL.P.map(l => ({sym: l.sym, q: l.q})), tp: $('#rlTp').value, sl: $('#rlSl').value,
+    und_above: $('#rlUa').value, und_below: $('#rlUb').value, order_type: seg('rlType'), price: $('#rlPx').value, cd: $('#rlCD').value};
+  if (tm === 'hold') { const n = +$('#rlHoldN').value; if (!(n > 0)) return ($('#rlMsg').textContent = 'Enter how long to hold.'); b.hold_min = n * +$('#rlHoldU').value; }
+  if (tm === 'at') { if (!$('#rlAt').value) return ($('#rlMsg').textContent = 'Pick the date and time.'); b.close_at = $('#rlAt').value; }
+  try { await api('/api/tr/rules/save', b); $('#rlModal').classList.add('hidden'); toast('Close rule saved – the server is watching it.'); lvAccount(); }
+  catch (e) { $('#rlMsg').textContent = e.message; }
+};
 const isOcc = x => /\d{6}[CP]\d{8}$/.test(x || ''), occRoot = x => isOcc(x) ? x.replace(/\d{6}[CP]\d{8}$/, '') : x;
 const gcd = (a, b) => b ? gcd(b, a % b) : a;
 let LC = null;
@@ -4331,6 +4557,8 @@ def main():
     ap.add_argument("--lan", action="store_true", help="allow phones/tablets on your Wi-Fi to connect")
     a = ap.parse_args()
     tr_load()
+    rules_load()
+    threading.Thread(target=rules_loop, daemon=True).start()
     path = a.csv or CSV_PATH or find_csv()
     if not os.path.exists(path):
         sys.exit(f"File not found: {path}")

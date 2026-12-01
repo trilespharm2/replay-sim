@@ -4,3 +4,4 @@ tradier_config.json
 ict_sim_trades.db
 *.csv
 __pycache__/
+tradier_rules.json
