@@ -2500,7 +2500,8 @@ body.live .chead .sym{cursor:pointer;text-decoration:underline dotted}
   <div class="row hidden" id="lcPxRow"><label>Limit price</label><input id="lcPx" type="number" step="0.01" min="0" style="width:90px"><select id="lcCD" style="width:auto"><option value="credit">credit – you receive</option><option value="debit">debit – you pay</option></select></div>
   <div class="k" id="lcEst" style="margin:6px 0"></div>
   <div class="k" id="lcMsg" style="white-space:pre-wrap;min-height:16px"></div>
-  <div class="row" style="margin-top:8px"><button id="lcPreview">Preview with Tradier</button><span style="flex:1"></span><button id="lcCancel">Cancel</button><button class="on" id="lcSend">Send close order</button></div>
+  <div class="row" style="margin-top:8px"><button id="lcRule" title="Close automatically on take profit, stop loss, a price level or after a set time">⏱ Close on a condition…</button><span style="flex:1"></span></div>
+  <div class="row" style="margin-top:4px"><button id="lcPreview">Preview with Tradier</button><span style="flex:1"></span><button id="lcCancel">Cancel</button><button class="on" id="lcSend">Send close order</button></div>
 </div></div>
 <div id="rlModal" class="modal hidden"><div class="box" style="width:560px;max-width:96vw">
   <h2 id="rlTitle">Close rule</h2>
@@ -3833,8 +3834,18 @@ async function lvQuote() {
   oaRender();
 }
 // ---------- account
-async function lvAccount() {
-  if (!LV.acct) return;
+async function lvAccount(force) {        // one request at a time; after a Tradier 503/timeout wait a minute before polling again
+  if (!LV.acct || LV.acctBusy || (!force && Date.now() < (LV.acctPause || 0))) return;
+  LV.acctBusy = true;
+  try { await lvAccountRaw(); LV.acctPause = 0; }
+  catch (e) {
+    if (/\b50[234]\b|Upstream|DEADLINE|Cannot reach/.test(e.message)) {
+      LV.acctPause = Date.now() + 60000;
+      $('#lvTab').innerHTML = `<div style="padding:10px;color:var(--mut)">Tradier's paper-trading (sandbox) service isn't responding right now – ${e.message.slice(0, 120)}.<br>Charts and quotes still work. Retrying in 1 minute, or click a tab to try now.</div>`;
+    } else throw e;
+  } finally { LV.acctBusy = false; }
+}
+async function lvAccountRaw() {
   const A = `accounts/${LV.acct}`, cls = v => v > 0 ? 'pos' : v < 0 ? 'neg' : '';
   if (LV.tab === 'bal') {
     const b = (await tr(`${A}/balances`)).balances || {}, m = b.margin || b.cash || b.pdt || {};
@@ -3890,10 +3901,10 @@ async function lvAccount() {
 }
 $('#lvTab').addEventListener('click', async e => {
   const t = e.target;
-  if (t.dataset.cx) { try { await api('/api/tr/cancel', {id: t.dataset.cx}); lvMsg(`Order ${t.dataset.cx} cancel sent.`); } catch (err) { lvMsg(err.message, true); } lvAccount(); }
+  if (t.dataset.cx) { try { await api('/api/tr/cancel', {id: t.dataset.cx}); lvMsg(`Order ${t.dataset.cx} cancel sent.`); } catch (err) { lvMsg(err.message, true); } lvAccount(true); }
   if (t.dataset.rule) rlOpen(JSON.parse(t.dataset.rule));
   if (t.dataset.rledit) { const r = LV.rules.find(x => x.id === t.dataset.rledit); if (r) rlOpen(r.legs.map(l => l.sym), r); }
-  if (t.dataset.rldel) { if (confirm('Delete this close rule?')) { await api('/api/tr/rules/delete', {id: t.dataset.rldel}); lvAccount(); } }
+  if (t.dataset.rldel) { if (confirm('Delete this close rule?')) { await api('/api/tr/rules/delete', {id: t.dataset.rldel}); lvAccount(true); } }
   if (t.dataset.flat) lcOpen([t.dataset.flat]);
   if (t.dataset.grp) lcOpen(LV.groups[+t.dataset.grp].legs);
 });
@@ -3927,13 +3938,13 @@ function rlSync() {
 $('#rlTime').onchange = rlSync;
 $$('#rlType button').forEach(b => b.onclick = () => { $$('#rlType button').forEach(x => x.classList.toggle('on', x === b)); rlSync(); });
 $('#rlCancel').onclick = () => $('#rlModal').classList.add('hidden');
-$('#rlDel').onclick = async () => { await api('/api/tr/rules/delete', {id: RL.rule.id}); $('#rlModal').classList.add('hidden'); lvAccount(); };
+$('#rlDel').onclick = async () => { await api('/api/tr/rules/delete', {id: RL.rule.id}); $('#rlModal').classList.add('hidden'); lvAccount(true); };
 $('#rlSave').onclick = async () => {
   const tm = $('#rlTime').value, b = {id: RL.rule?.id, legs: RL.P.map(l => ({sym: l.sym, q: l.q})), tp: $('#rlTp').value, sl: $('#rlSl').value,
     und_above: $('#rlUa').value, und_below: $('#rlUb').value, order_type: seg('rlType'), price: $('#rlPx').value, cd: $('#rlCD').value};
   if (tm === 'hold') { const n = +$('#rlHoldN').value; if (!(n > 0)) return ($('#rlMsg').textContent = 'Enter how long to hold.'); b.hold_min = n * +$('#rlHoldU').value; }
   if (tm === 'at') { if (!$('#rlAt').value) return ($('#rlMsg').textContent = 'Pick the date and time.'); b.close_at = $('#rlAt').value; }
-  try { await api('/api/tr/rules/save', b); $('#rlModal').classList.add('hidden'); toast('Close rule saved – the server is watching it.'); lvAccount(); }
+  try { await api('/api/tr/rules/save', b); $('#rlModal').classList.add('hidden'); toast('Close rule saved – the server is watching it.'); lvAccount(true); }
   catch (e) { $('#rlMsg').textContent = e.message; }
 };
 const isOcc = x => /\d{6}[CP]\d{8}$/.test(x || ''), occRoot = x => isOcc(x) ? x.replace(/\d{6}[CP]\d{8}$/, '') : x;
@@ -4002,7 +4013,8 @@ $$('#lcType button').forEach(b => b.onclick = () => { $$('#lcType button').forEa
 $('#lcQty').oninput = lcRender; $('#lcPx').oninput = () => { LC.pxSet = true; };
 $('#lcPreview').onclick = () => lcSend(true); $('#lcSend').onclick = () => lcSend(false);
 $('#lcCancel').onclick = () => $('#lcModal').classList.add('hidden');
-$$('.lvAcct .tabs [data-lt]').forEach(b => b.onclick = () => { LV.tab = b.dataset.lt; $$('.lvAcct .tabs [data-lt]').forEach(x => x.classList.toggle('on', x === b)); lvAccount().catch(e => lvMsg(e.message, true)); });
+$('#lcRule').onclick = () => { const syms = lcSel().map(l => l.sym); if (!syms.length) return; $('#lcModal').classList.add('hidden'); rlOpen(syms); };
+$$('.lvAcct .tabs [data-lt]').forEach(b => b.onclick = () => { LV.tab = b.dataset.lt; $$('.lvAcct .tabs [data-lt]').forEach(x => x.classList.toggle('on', x === b)); lvAccount(true).catch(e => lvMsg(e.message, true)); });
 
 // ---------- symbol search
 let lvSugT;
@@ -4297,7 +4309,7 @@ async function lvSend(body, preview) {
     return o;
   } catch (e) { lvMsg(e.message, true); throw e; }
 }
-function oaShowOrders() { LV.tab = 'ord'; $$('.lvAcct .tabs [data-lt]').forEach(x => x.classList.toggle('on', x.dataset.lt === 'ord')); setTimeout(() => lvAccount().catch(() => {}), 800); }
+function oaShowOrders() { LV.tab = 'ord'; $$('.lvAcct .tabs [data-lt]').forEach(x => x.classList.toggle('on', x.dataset.lt === 'ord')); setTimeout(() => lvAccount(true).catch(() => {}), 800); }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function oaSmartPlace() {
   const mode = $('#oaSmart').value, cfg = {normal: [4, 10], fast: [3, 5], patient: [5, 20], off: [1, 0], day: [1, 0]}[mode];
