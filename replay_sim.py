@@ -2577,6 +2577,7 @@ function setTheme(t, chartToo = true) {
 }
 // session / day markers + trade visibility (global, saved per browser)
 const DEF_MK = {daySep: false, dayHL: false, dayStart: '00:00', dayLabels: false, showOpen: true, showClosed: false,
+  mno: false, ndog: false, ndogN: 3, nwog: false, nwogN: 3, weekHL: false,
   sess: {asia: {name: 'Asia', start: '20:00', end: '00:00', v: false, hl: false}, london: {name: 'London', start: '02:00', end: '05:00', v: false, hl: false},
          ny: {name: 'New York', start: '09:30', end: '16:00', v: false, hl: false}}};
 let MK = Object.assign({}, DEF_MK, ls('markers3') || {}); MK.showClosed = false;   // closed trades always start hidden MK.sess = Object.assign({}, DEF_MK.sess, MK.sess || {});
@@ -3250,12 +3251,69 @@ function rangeHL(c, t0, t1) {     // high/low of loaded bars with time in [t0, t
 }
 function vline(g, x, h, col, txt) { g.strokeStyle = col; g.lineWidth = 1; g.setLineDash([4, 4]); g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke(); g.setLineDash([]); if (txt) label(g, x + 3, h - 6, txt, col); }
 function hseg(g, xa, xb, y, col, txt, lw = 1.5) { if (y == null) return; g.strokeStyle = col; g.lineWidth = lw; g.setLineDash([]); g.beginPath(); g.moveTo(xa, y); g.lineTo(xb, y); g.stroke(); if (txt) label(g, xb + 3, y + 4, txt, col); }
+// ---- ICT opens & gaps (MNO, NDOG, NWOG) and week high/low – built only from bars already on the chart (no look-ahead)
+const WK = 7 * 86400, WK_OFF = 3 * 86400;                    // epoch day 0 was a Thursday; +3 days lines weeks up on Monday 00:00
+const weekStart = (t, off) => Math.floor((t + WK_OFF + off) / WK) * WK - WK_OFF - off;
+function gapAt(c, t) {                                         // close of the last bar before t, open of the first bar at/after t
+  const B = c.bars, i = lb(B.t, t); if (i <= 0 || i >= B.t.length) return null;
+  if (B.t[i] - t > 4 * 86400 || t - B.t[i - 1] > 4 * 86400) return null;   // long holiday / data hole
+  return {c: B.c[i - 1], o: B.o[i], t0: B.t[i - 1], t1: B.t[i]};
+}
+function gapBox(c, g, w, t, gp, col, name, lastT) {
+  const xs = X(c, t), xe = X(c, lastT) ?? w; if (xs == null || xs > w) return;
+  const y1 = Y(c, gp.c), y2 = Y(c, gp.o); if (y1 == null || y2 == null) return;
+  const xa = Math.max(xs, 0), xb = Math.min(xe, w), top = Math.min(y1, y2), ht = Math.max(Math.abs(y2 - y1), 1);
+  g.globalAlpha = 0.16; g.fillStyle = col; g.fillRect(xa, top, xb - xa, ht); g.globalAlpha = 1;
+  hseg(g, xa, xb, y1, col, '', 1); hseg(g, xa, xb, y2, col, '', 1);
+  g.strokeStyle = col; g.lineWidth = 1; g.setLineDash([2, 3]); g.beginPath(); g.moveTo(xa, (y1 + y2) / 2); g.lineTo(xb, (y1 + y2) / 2); g.stroke(); g.setLineDash([]);
+  label(g, xa + 3, top - 3, `${name} ${fmtT(t).slice(5, 10)} · CE ${fp((gp.c + gp.o) / 2)}`, col);
+}
+function drawIctOpens(c, g, w, h, tfs, tA, tB, lastT) {
+  const B = c.bars, now = B.t.at(-1);
+  if (MK.nwog) {                                               // Friday close → Sunday 18:00 ET open, last N weeks, extended right
+    let ws = weekStart(now, 6 * 3600), n = 0;
+    for (let k = 0; k < 12 && n < (MK.nwogN || 3); k++, ws -= WK) { const gp = gapAt(c, ws); if (!gp) continue; n++; gapBox(c, g, w, ws, gp, '#ab47bc', 'NWOG', lastT); }
+  }
+  if (MK.ndog && tfs < 86400) {                                // 17:00 close → 18:00 ET open (Mon–Thu evenings), last N days, extended right
+    let d = Math.floor((now + 6 * 3600) / 86400) * 86400 - 6 * 3600, n = 0;
+    for (let k = 0; k < 15 && n < (MK.ndogN || 3); k++, d -= 86400) {
+      if (d === weekStart(d, 6 * 3600)) continue;            // Sunday 18:00 is the week's open (NWOG), not an NDOG
+      const gp = gapAt(c, d); if (!gp || gp.t1 - gp.t0 > 86400) continue; n++; gapBox(c, g, w, d, gp, '#29b6f6', 'NDOG', lastT);
+    }
+  }
+  if (MK.mno && tfs < 86400) {                                 // New York midnight open, drawn across that day
+    for (let d = Math.floor(tA / 86400) * 86400; d <= tB; d += 86400) {
+      const i = lb(B.t, d); if (i >= B.t.length || B.t[i] !== d) continue;   // needs a candle that starts at 00:00
+      const xs = X(c, d), xe = X(c, Math.min(d + 86400, lastT)); if (xs == null || xe == null || xe < 0 || xs > w) continue;
+      const y = Y(c, B.o[i]); g.setLineDash([6, 3]); hseg(g, Math.max(xs, 0), Math.min(xe, w), y, '#ffa726', '', 1.5); g.setLineDash([]);
+      label(g, Math.max(xs, 0) + 3, y - 3, 'MNO ' + fp(B.o[i]), '#ffa726');
+    }
+  }
+  if (MK.weekHL) {                                             // each week's high/low; last finished week extended right as PWH / PWL
+    const off = MK.dayStart === '18:00' ? 6 * 3600 : 0, col = '#ff7043', curW = weekStart(now, off);
+    for (let ws = weekStart(tA, off); ws <= tB; ws += WK) {
+      if (ws >= curW) break;
+      const hl = rangeHL(c, ws, ws + WK); if (!hl) continue;
+      const xs = X(c, ws), xe = X(c, ws + WK); if (xs == null || xe == null || xe < 0 || xs > w) continue;
+      hseg(g, Math.max(xs, 0), Math.min(xe, w), Y(c, hl.h), col, '', 2); hseg(g, Math.max(xs, 0), Math.min(xe, w), Y(c, hl.l), col, '', 2);
+    }
+    const pw = rangeHL(c, curW - WK, curW);
+    if (pw) { const xs = Math.max(X(c, curW) ?? 0, 0), xe = Math.min(X(c, lastT) ?? w, w);
+      if (xe > xs) { g.setLineDash([6, 3]); hseg(g, xs, xe, Y(c, pw.h), col, '', 1.5); hseg(g, xs, xe, Y(c, pw.l), col, '', 1.5); g.setLineDash([]);
+        label(g, xs + 3, Y(c, pw.h) - 3, 'PWH ' + fp(pw.h), col); label(g, xs + 3, Y(c, pw.l) + 12, 'PWL ' + fp(pw.l), col); } }
+  }
+}
 function drawMarkers(c, g, w, h) {
-  const tfs = TFMIN[c.tf] * 60, B = c.bars; if (!B.t.length || tfs >= 86400) return;
+  const tfs = TFMIN[c.tf] * 60, B = c.bars; if (!B.t.length) return;
+  if (tfs >= 86400) {                                          // daily charts: only the weekly items
+    const r = c.chart.timeScale().getVisibleLogicalRange(); if (!r) return;
+    const lastT = B.t.at(-1) + tfs; drawIctOpens(c, g, w, h, tfs, logicalToTime(c, Math.max(0, Math.floor(r.from))), Math.min(logicalToTime(c, Math.ceil(r.to)), lastT), lastT); return;
+  }
   const r = c.chart.timeScale().getVisibleLogicalRange(); if (!r) return;
   const lastT = B.t.at(-1) + tfs;
   const tA = logicalToTime(c, Math.max(0, Math.floor(r.from))), tB = Math.min(logicalToTime(c, Math.ceil(r.to)), lastT);
   const dayCol = THEME === 'light' ? '#78909c' : '#90a4ae';
+  drawIctOpens(c, g, w, h, tfs, tA, tB, lastT);
   if (MK.daySep || MK.dayHL) {
     const off = MK.dayStart === '18:00' ? 6 * 3600 : 0, ink2 = lightBg() ? '#000' : '#cfd8dc';
     for (let k = Math.floor((tA + off) / 86400); k <= Math.floor((tB + off) / 86400); k++) {
@@ -3267,7 +3325,7 @@ function drawMarkers(c, g, w, h) {
         g.strokeStyle = ink2; g.globalAlpha = 1; g.lineWidth = 1; g.setLineDash([3, 3]); g.beginPath(); g.moveTo(xs, 0); g.lineTo(xs, h); g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
         if (lab) label(g, xs + 3, h - 6, DOW[new Date(k * 86400 * 1000).getUTCDay()] + ' ' + fmtT(k * 86400).slice(5, 10), dayCol);
       }
-      if (MK.dayHL && de <= T && xe != null && xe >= 0) {                  // only once the day has closed                              // solid high / low spanning the day
+      if (MK.dayHL && de <= (LIVE ? lastT - tfs : T) && xe != null && xe >= 0) {                  // only once the day has closed                              // solid high / low spanning the day
         const xa = Math.max(xs ?? 0, 0);
         hseg(g, xa, xe, Y(c, hl.h), ink2, lab ? 'H ' + fp(hl.h) : '', 2); hseg(g, xa, xe, Y(c, hl.l), ink2, lab ? 'L ' + fp(hl.l) : '', 2);
       }
@@ -3297,6 +3355,12 @@ $('#bMarkers').onclick = e => {
   m.innerHTML = `<div class="mh">Daily</div><div class="mrow">${cb('daySep', 'Day separator lines (dotted)', MK.daySep)}</div><div class="mrow">${cb('dayHL', 'Day high / low lines', MK.dayHL)}</div>
     <div class="mrow">Day starts <select data-ds><option value="00:00" ${MK.dayStart === '00:00' ? 'selected' : ''}>00:00 midnight ET</option><option value="18:00" ${MK.dayStart === '18:00' ? 'selected' : ''}>18:00 ET (futures)</option></select></div>
     <div class="mrow">${cb('dayLabels', 'Show date / price labels', MK.dayLabels)}</div>
+    <div class="mh">Weekly</div><div class="mrow">${cb('weekHL', 'Week high / low lines (+ previous week PWH / PWL extended)', MK.weekHL)}</div>
+    <div class="mh">ICT opens &amp; gaps</div>
+    <div class="mrow">${cb('mno', 'Midnight Open (MNO) – 00:00 ET', MK.mno)}</div>
+    <div class="mrow">${cb('ndog', 'NDOG – new day opening gap (17:00 close → 18:00 open)', MK.ndog)} <select data-mkn="ndogN">${[1, 2, 3, 4, 5].map(n => `<option ${n === (MK.ndogN || 3) ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
+    <div class="mrow">${cb('nwog', 'NWOG – new week opening gap (Fri close → Sun 18:00 open)', MK.nwog)} <select data-mkn="nwogN">${[1, 2, 3, 4, 5].map(n => `<option ${n === (MK.nwogN || 3) ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
+    <div class="mrow" style="color:var(--mut);font-size:11px">Gaps show the most recent ones (number on the right), boxed with their CE (midpoint), extended to the latest candle.</div>
     <div class="mh">Sessions (ET · charts 1H and below)</div>` +
     Object.entries(MK.sess).map(([k, s]) => `<div class="mrow"><b style="width:74px">${s.name}</b><input type="time" data-st="${k}.start" value="${s.start}">–<input type="time" data-st="${k}.end" value="${s.end}"></div>
       <div class="mrow" style="padding-left:88px">${cb(k + '.v', 'Open/close lines', s.v)} ${cb(k + '.hl', 'High / low', s.hl)}</div>`).join('') +
@@ -3307,6 +3371,7 @@ $('#bMarkers').onclick = e => {
     const t = ev.target;
     if (t.dataset.mk) { const [a, b] = t.dataset.mk.split('.'); if (b) MK.sess[a][b] = t.checked; else MK[a] = t.checked; }
     if (t.dataset.ds !== undefined) MK.dayStart = t.value;
+    if (t.dataset.mkn) MK[t.dataset.mkn] = +t.value;
     if (t.dataset.st && t.value) { const [a, b] = t.dataset.st.split('.'); MK.sess[a][b] = t.value; }
     ls('markers3', MK); updatePriceLines(); syncDayBtn();
   };

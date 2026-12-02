@@ -22,6 +22,8 @@ The chart library loads from the internet (unpkg). If you need to run offline, d
 - **Day H/L** (top-bar button, off by default): turns the ICT-style daily markers on and off. Each day gets a dotted separator line and solid high/low lines that span that day.
 - **Markers ▾** (all charts, saved in your browser):
   - Daily markers: separator and high/low lines can be switched separately. The day can start at 00:00 or 18:00 ET, and date/price labels are optional.
+  - Week high/low lines for each week, with the previous week's high and low (PWH / PWL) extended to the latest candle. Weeks start Monday 00:00, or Sunday 18:00 when the day starts at 18:00.
+  - ICT opens and gaps: **Midnight Open (MNO)** at 00:00 ET, **NDOG** (new day opening gap, 17:00 close → 18:00 open) and **NWOG** (new week opening gap, Friday close → Sunday 18:00 open). Gaps are boxed with their CE (midpoint) and extended to the latest candle; choose how many recent gaps to show (1–5). MNO needs a candle that starts at 00:00, so it shows on charts up to 2H; NWOG and week high/low also show on the daily chart.
   - Asia, London and New York sessions, each with editable ET times. For each session you can turn on open/close vertical lines, the high/low lines, or both. These show on charts of 1H and below.
   - Closed trades are hidden from the chart each time the simulator starts. Tick "Show closed trades" to see them. The 👁 button in the Positions, Orders and History tabs hides or shows a single trade.
 - **Navigation**:
