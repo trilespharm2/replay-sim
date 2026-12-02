@@ -1339,6 +1339,8 @@ def tr_load():
         if env_tok != TR.get("token"):
             TR["account"] = None                    # the saved account belonged to another token – look it up again
         TR["token"] = env_tok
+    if os.environ.get("TRADIER_DATA_BASE", "").strip():           # testing: point real-time market data at a mock server
+        TR["data_base"] = os.environ["TRADIER_DATA_BASE"].strip()
     if os.environ.get("TRADIER_DATA_TOKEN", "").strip():
         TR["data_token"] = os.environ["TRADIER_DATA_TOKEN"].strip()
     if os.environ.get("TRADIER_ACCOUNT", "").strip():
@@ -1576,7 +1578,31 @@ def _close_body(legs, o):
     return b
 
 
+def rules_fills():
+    """Fetch Tradier's (sandbox) fill for rules that sent a close order, to compare with the real-time price at the trigger."""
+    for r in [x for x in RULES["list"] if x.get("status") == "sent" and x.get("order_id") and x.get("account") == TR["account"] and not x.get("fill_done")]:
+        o = (tr_req("GET", f"accounts/{TR['account']}/orders/{r['order_id']}") or {}).get("order") or {}
+        st = o.get("status")
+        if st in ("filled", "partially_filled", "canceled", "rejected", "expired"):
+            px = float(o.get("avg_fill_price") or 0) or None
+            if px is not None and len(r["legs"]) > 1:
+                px = abs(px)                                      # spreads: compare the net price per spread
+            with RULES["lock"]:
+                r["fill"] = dict(status=st, price=px, time=o.get("transaction_date"))
+                rt = r.get("rt") or {}
+                if px is not None and rt.get("unit") is not None:
+                    # per share / per spread, + = better than the real-time price for you
+                    r["fill"]["diff_unit"] = round((px - rt["unit"]) * (1 if rt["credit"] else -1), 4)
+                    r["fill"]["diff_usd"] = round(r["fill"]["diff_unit"] * rt["units"] * rt["mult"], 2)
+                r["fill_done"] = st != "partially_filled"
+                rules_save()
+
+
 def rules_check():
+    try:
+        rules_fills()
+    except Exception as ex:
+        print(f"  ! Close rules: could not read fills ({ex})")
     act = [r for r in RULES["list"] if r["status"] == "active" and r.get("account") == TR["account"]]
     if not act or not TR["token"] or not TR["account"]:
         return
@@ -1607,8 +1633,25 @@ def rules_check():
         r["pl"], r["und"] = round(pl, 2), und
         if not why:
             continue
+        # what the close would have cost at this moment's quotes: sells at the bid, buys at the ask (+ = you receive)
+        n_units = 0
+        for l in live:
+            n_units = math.gcd(n_units, int(abs(l["q"])))
+        n_units = n_units or 1
+        legs_rt, net = [], 0.0
+        for l in live:
+            q_ = Q.get(l["sym"], {}); bid, ask = float(q_.get("bid") or 0), float(q_.get("ask") or 0)
+            px = (bid if l["q"] > 0 else ask) or float(q_.get("last") or 0)
+            legs_rt.append(dict(sym=l["sym"], side="sell" if l["q"] > 0 else "buy", px=px, bid=bid, ask=ask, last=float(q_.get("last") or 0)))
+            net += (1 if l["q"] > 0 else -1) * px * abs(l["q"]) / n_units
+        mult = 100 if any(OCC_RE.search(l["sym"]) for l in live) else 1
+        multi = len(live) > 1
+        rt = dict(time=now.strftime("%Y-%m-%d %H:%M:%S"), source="real-time" if TR.get("data_token") else "sandbox (delayed)", legs=legs_rt,
+                  units=n_units, mult=mult, credit=(net >= 0) if multi else (live[0]["q"] > 0),
+                  unit=round(abs(net), 4) if multi else legs_rt[0]["px"],
+                  pl=round(sum((lr["px"] * l["q"] * (100 if OCC_RE.search(l["sym"]) else 1)) - l["cost"] for lr, l in zip(legs_rt, live)), 2))
         with RULES["lock"]:
-            r.update(status="sending", fired=now.strftime("%Y-%m-%dT%H:%M"), msg="Triggered: " + "; ".join(why)); rules_save()
+            r.update(status="sending", fired=now.strftime("%Y-%m-%dT%H:%M"), msg="Triggered: " + "; ".join(why), rt=rt, fill=None, fill_done=False); rules_save()
         try:
             js = tr_req("POST", f"accounts/{TR['account']}/orders", _close_body(live, r["order"]))
             o = js.get("order") or {}
@@ -3949,10 +3992,18 @@ async function lvAccountRaw() {
     if (!R.length) { $('#lvTab').innerHTML = '<div style="padding:10px;color:var(--mut)">No close rules yet. Add one with ⏱ on the Positions tab.</div>'; return; }
     const cond = r => { const c = r.cond, o = []; if (c.tp != null) o.push(`TP P&L ≥ $${c.tp}`); if (c.sl != null) o.push(`SL P&L ≤ −$${c.sl}`);
       if (c.und_above != null) o.push(`${r.root} ≥ ${c.und_above}`); if (c.und_below != null) o.push(`${r.root} ≤ ${c.und_below}`); if (c.close_at) o.push(`at ${c.close_at.replace('T', ' ')} ET`); return o.join(' · '); };
+    const cmp = r => { const rt = r.rt; if (!rt) return '';
+      const m = rt.legs.length > 1, unit = v => m ? `$${(+v).toFixed(2)} ${rt.credit ? 'credit' : 'debit'}` : (+v).toFixed(2);
+      let t = `<div class="k">At trigger (${rt.source}, ${rt.time.slice(11)}): ${rt.legs.map(l => `${l.side} ${l.sym} ${l.px} <span style="opacity:.7">(bid ${l.bid} / ask ${l.ask})</span>`).join(' · ')}${m ? ` → ${unit(rt.unit)} per spread` : ''} · P&L ${$f(rt.pl)}</div>`;
+      const f = r.fill;
+      if (!f) t += `<div class="k">Tradier fill: waiting…</div>`;
+      else if (f.price == null) t += `<div class="k">Tradier order ${f.status}.</div>`;
+      else t += `<div class="k">Tradier fill: ${unit(f.price)} (${f.status})${f.diff_usd != null ? ` · <b class="${f.diff_usd >= 0 ? 'pos' : 'neg'}">${f.diff_usd >= 0 ? '+' : ''}${$f(f.diff_usd)}</b> vs the price at trigger` : ''}</div>`;
+      return t; };
     $('#lvTab').innerHTML = `<div class="k" style="padding:4px 8px">Server check: ${j.last_check ? 'last ' + j.last_check + ' ET' : 'waiting…'}${j.last_error ? ` · <span class="neg">${j.last_error}</span>` : ''}</div>
       <table><tr><th>Position</th><th>Conditions</th><th>Close with</th><th>Status</th><th>P&L now</th><th></th></tr>${R.map(r => `<tr><td style="text-align:left">${r.legs.map(l => `${l.q} ${l.sym}`).join('<br>')}</td>
       <td style="text-align:left">${cond(r)}</td><td>${r.order.type === 'limit' ? `limit ${r.order.price}${r.legs.length > 1 ? ' ' + r.order.cd : ''}` : 'market'}</td>
-      <td style="text-align:left;white-space:normal;max-width:280px"><b class="${r.status === 'failed' ? 'neg' : r.status === 'active' ? 'pos' : ''}">${r.status}</b>${r.msg ? `<div class="k">${r.msg}</div>` : ''}</td>
+      <td style="text-align:left;white-space:normal;max-width:280px"><b class="${r.status === 'failed' ? 'neg' : r.status === 'active' ? 'pos' : ''}">${r.status}</b>${r.msg ? `<div class="k">${r.msg}</div>` : ''}${cmp(r)}</td>
       <td>${r.pl != null ? $f(r.pl) : '—'}</td><td style="white-space:nowrap">${r.status === 'active' ? `<button data-rledit="${r.id}">Edit</button>` : ''}<button data-rldel="${r.id}">Delete</button></td></tr>`).join('')}</table>`;
   } else {
     const os = arr(((await tr(`${A}/orders`, {includeTags: 'true'})).orders || {}).order).sort((a, b) => b.id - a.id).slice(0, 60);
