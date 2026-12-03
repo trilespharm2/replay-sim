@@ -2620,7 +2620,7 @@ function setTheme(t, chartToo = true) {
 }
 // session / day markers + trade visibility (global, saved per browser)
 const DEF_MK = {daySep: false, dayHL: false, dayStart: '00:00', dayLabels: false, showOpen: true, showClosed: false,
-  mno: false, ndog: false, ndogN: 3, nwog: false, nwogN: 3, weekHL: false,
+  mno: false, ndog: false, ndogN: 3, nwog: false, nwogN: 3, weekHL: false, dowLabels: false, rthGap: false,
   sess: {asia: {name: 'Asia', start: '20:00', end: '00:00', v: false, hl: false}, london: {name: 'London', start: '02:00', end: '05:00', v: false, hl: false},
          ny: {name: 'New York', start: '09:30', end: '16:00', v: false, hl: false}}};
 let MK = Object.assign({}, DEF_MK, ls('markers3') || {}); MK.showClosed = false;   // closed trades always start hidden MK.sess = Object.assign({}, DEF_MK.sess, MK.sess || {});
@@ -3303,7 +3303,7 @@ function gapAt(c, t) {                                         // close of the l
   return {c: B.c[i - 1], o: B.o[i], t0: B.t[i - 1], t1: B.t[i]};
 }
 function gapBox(c, g, w, t, gp, col, name, lastT) {
-  const xs = X(c, t), xe = X(c, lastT) ?? w; if (xs == null || xs > w) return;
+  const xs = X(c, t), xe = X(c, lastT) ?? w; if (xs == null || xs > w || xe < 0) return;
   const y1 = Y(c, gp.c), y2 = Y(c, gp.o); if (y1 == null || y2 == null) return;
   const xa = Math.max(xs, 0), xb = Math.min(xe, w), top = Math.min(y1, y2), ht = Math.max(Math.abs(y2 - y1), 1);
   g.globalAlpha = 0.16; g.fillStyle = col; g.fillRect(xa, top, xb - xa, ht); g.globalAlpha = 1;
@@ -3322,6 +3322,16 @@ function drawIctOpens(c, g, w, h, tfs, tA, tB, lastT) {
     for (let k = 0; k < 15 && n < (MK.ndogN || 3); k++, d -= 86400) {
       if (d === weekStart(d, 6 * 3600)) continue;            // Sunday 18:00 is the week's open (NWOG), not an NDOG
       const gp = gapAt(c, d); if (!gp || gp.t1 - gp.t0 > 86400) continue; n++; gapBox(c, g, w, d, gp, '#29b6f6', 'NDOG', lastT);
+    }
+  }
+  if (MK.rthGap && tfs < 86400) {                             // regular-hours gap: prior session's 16:00 close → today's 09:30 open
+    const tod = t => ((t % 86400) + 86400) % 86400;
+    for (let d = Math.floor(tA / 86400) * 86400 - 86400; d <= tB; d += 86400) {
+      const o = d + 34200, i = lb(B.t, o); if (i <= 0 || i >= B.t.length || B.t[i] !== o) continue;   // needs a candle that starts at 09:30
+      let k = i - 1; while (k >= 0 && B.t[k] > o - 5 * 86400 && (tod(B.t[k]) >= 57600 || tod(B.t[k]) < 34200)) k--;
+      if (k < 0 || B.t[k] <= o - 5 * 86400) continue;
+      const xe = Math.min(d + 57600, lastT); if ((X(c, xe) ?? -1) < 0) continue;
+      gapBox(c, g, w, o, {c: B.c[k], o: B.o[i]}, '#66bb6a', 'RTH gap', xe);
     }
   }
   if (MK.mno && tfs < 86400) {                                 // New York midnight open, drawn across that day
@@ -3357,6 +3367,16 @@ function drawMarkers(c, g, w, h) {
   const tA = logicalToTime(c, Math.max(0, Math.floor(r.from))), tB = Math.min(logicalToTime(c, Math.ceil(r.to)), lastT);
   const dayCol = THEME === 'light' ? '#78909c' : '#90a4ae';
   drawIctOpens(c, g, w, h, tfs, tA, tB, lastT);
+  if (MK.dowLabels) {                                          // weekday name centred over each day
+    const off = MK.dayStart === '18:00' ? 6 * 3600 : 0;
+    g.font = 'bold 12px sans-serif'; g.textAlign = 'center';
+    for (let k = Math.floor((tA + off) / 86400); k <= Math.floor((tB + off) / 86400); k++) {
+      const ds = k * 86400 - off, de = ds + 86400; if (!rangeHL(c, ds, de)) continue;
+      const xs = Math.max(X(c, ds) ?? 0, 0), xe = Math.min(X(c, Math.min(de, lastT)) ?? w, w); if (xe - xs < 34) continue;
+      g.fillStyle = dayCol; g.globalAlpha = 0.85; g.fillText(DOW[new Date(k * 86400 * 1000).getUTCDay()] + (xe - xs > 90 ? ' ' + fmtT(k * 86400).slice(5, 10) : ''), (xs + xe) / 2, 36); g.globalAlpha = 1;
+    }
+    g.textAlign = 'left';
+  }
   if (MK.daySep || MK.dayHL) {
     const off = MK.dayStart === '18:00' ? 6 * 3600 : 0, ink2 = lightBg() ? '#000' : '#cfd8dc';
     for (let k = Math.floor((tA + off) / 86400); k <= Math.floor((tB + off) / 86400); k++) {
@@ -3398,11 +3418,13 @@ $('#bMarkers').onclick = e => {
   m.innerHTML = `<div class="mh">Daily</div><div class="mrow">${cb('daySep', 'Day separator lines (dotted)', MK.daySep)}</div><div class="mrow">${cb('dayHL', 'Day high / low lines', MK.dayHL)}</div>
     <div class="mrow">Day starts <select data-ds><option value="00:00" ${MK.dayStart === '00:00' ? 'selected' : ''}>00:00 midnight ET</option><option value="18:00" ${MK.dayStart === '18:00' ? 'selected' : ''}>18:00 ET (futures)</option></select></div>
     <div class="mrow">${cb('dayLabels', 'Show date / price labels', MK.dayLabels)}</div>
+    <div class="mrow">${cb('dowLabels', 'Day-of-week labels (Mon, Tue …) at the top of each day', MK.dowLabels)}</div>
     <div class="mh">Weekly</div><div class="mrow">${cb('weekHL', 'Week high / low lines (+ previous week PWH / PWL extended)', MK.weekHL)}</div>
     <div class="mh">ICT opens &amp; gaps</div>
     <div class="mrow">${cb('mno', 'Midnight Open (MNO) – 00:00 ET', MK.mno)}</div>
     <div class="mrow">${cb('ndog', 'NDOG – new day opening gap (17:00 close → 18:00 open)', MK.ndog)} <select data-mkn="ndogN">${[1, 2, 3, 4, 5].map(n => `<option ${n === (MK.ndogN || 3) ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
     <div class="mrow">${cb('nwog', 'NWOG – new week opening gap (Fri close → Sun 18:00 open)', MK.nwog)} <select data-mkn="nwogN">${[1, 2, 3, 4, 5].map(n => `<option ${n === (MK.nwogN || 3) ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
+    <div class="mrow">${cb('rthGap', 'RTH gap – prior 16:00 close → 09:30 open (shown for each session)', MK.rthGap)}</div>
     <div class="mrow" style="color:var(--mut);font-size:11px">Gaps show the most recent ones (number on the right), boxed with their CE (midpoint), extended to the latest candle.</div>
     <div class="mh">Sessions (ET · charts 1H and below)</div>` +
     Object.entries(MK.sess).map(([k, s]) => `<div class="mrow"><b style="width:74px">${s.name}</b><input type="time" data-st="${k}.start" value="${s.start}">–<input type="time" data-st="${k}.end" value="${s.end}"></div>
