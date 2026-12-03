@@ -2620,7 +2620,7 @@ function setTheme(t, chartToo = true) {
 }
 // session / day markers + trade visibility (global, saved per browser)
 const DEF_MK = {daySep: false, dayHL: false, dayStart: '00:00', dayLabels: false, showOpen: true, showClosed: false,
-  mno: false, ndog: false, ndogN: 3, nwog: false, nwogN: 3, weekHL: false, dowLabels: false, rthGap: false,
+  mno: false, ndog: false, ndogN: 3, nwog: false, nwogN: 3, weekHL: false, dowLabels: false, rthGap: false, gapEdge: 'wick',
   sess: {asia: {name: 'Asia', start: '20:00', end: '00:00', v: false, hl: false}, london: {name: 'London', start: '02:00', end: '05:00', v: false, hl: false},
          ny: {name: 'New York', start: '09:30', end: '16:00', v: false, hl: false}}};
 let MK = Object.assign({}, DEF_MK, ls('markers3') || {}); MK.showClosed = false;   // closed trades always start hidden MK.sess = Object.assign({}, DEF_MK.sess, MK.sess || {});
@@ -3300,10 +3300,16 @@ const weekStart = (t, off) => Math.floor((t + WK_OFF + off) / WK) * WK - WK_OFF 
 function gapAt(c, t) {                                         // close of the last bar before t, open of the first bar at/after t
   const B = c.bars, i = lb(B.t, t); if (i <= 0 || i >= B.t.length) return null;
   if (B.t[i] - t > 4 * 86400 || t - B.t[i - 1] > 4 * 86400) return null;   // long holiday / data hole
-  return {c: B.c[i - 1], o: B.o[i], t0: B.t[i - 1], t1: B.t[i]};
+  return {c: B.c[i - 1], o: B.o[i], t0: B.t[i - 1], t1: B.t[i], h0: B.h[i - 1], l0: B.l[i - 1], h1: B.h[i], l1: B.l[i]};
 }
 function gapBox(c, g, w, t, gp, col, name, lastT) {
   const xs = X(c, gp.t0 ?? t), xe = X(c, lastT) ?? w; if (xs == null || xs > w || xe < 0) return;   // starts at the prior session's closing candle
+  let e1 = gp.c, e2 = gp.o;
+  if (MK.gapEdge !== 'co' && gp.h0 != null) {                // wick edges: the empty space between the two candles
+    const up = gp.o >= gp.c; e1 = up ? gp.h0 : gp.l0; e2 = up ? gp.l1 : gp.h1;
+    if (up ? e2 <= e1 : e2 >= e1) return;                    // candles overlap – no empty gap on this timeframe
+  }
+  gp = Object.assign({}, gp, {c: e1, o: e2});
   const y1 = Y(c, gp.c), y2 = Y(c, gp.o); if (y1 == null || y2 == null) return;
   const xa = Math.max(xs, 0), xb = Math.min(xe, w), top = Math.min(y1, y2), ht = Math.max(Math.abs(y2 - y1), 1);
   g.globalAlpha = 0.16; g.fillStyle = col; g.fillRect(xa, top, xb - xa, ht); g.globalAlpha = 1;
@@ -3331,7 +3337,7 @@ function drawIctOpens(c, g, w, h, tfs, tA, tB, lastT) {
       let k = i - 1; while (k >= 0 && B.t[k] > o - 5 * 86400 && (tod(B.t[k]) >= 57600 || tod(B.t[k]) < 34200)) k--;
       if (k < 0 || B.t[k] <= o - 5 * 86400) continue;
       const xe = Math.min(d + 57600, lastT); if ((X(c, xe) ?? -1) < 0) continue;
-      gapBox(c, g, w, o, {c: B.c[k], o: B.o[i], t0: B.t[k], t1: B.t[i]}, '#66bb6a', 'RTH gap', xe);
+      gapBox(c, g, w, o, {c: B.c[k], o: B.o[i], t0: B.t[k], t1: B.t[i], h0: B.h[k], l0: B.l[k], h1: B.h[i], l1: B.l[i]}, '#66bb6a', 'RTH gap', xe);
     }
   }
   if (MK.mno && tfs < 86400) {                                 // New York midnight open, drawn across that day
@@ -3425,6 +3431,7 @@ $('#bMarkers').onclick = e => {
     <div class="mrow">${cb('ndog', 'NDOG – new day opening gap (17:00 close → 18:00 open)', MK.ndog)} <select data-mkn="ndogN">${[1, 2, 3, 4, 5].map(n => `<option ${n === (MK.ndogN || 3) ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
     <div class="mrow">${cb('nwog', 'NWOG – new week opening gap (Fri close → Sun 18:00 open)', MK.nwog)} <select data-mkn="nwogN">${[1, 2, 3, 4, 5].map(n => `<option ${n === (MK.nwogN || 3) ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
     <div class="mrow">${cb('rthGap', 'RTH gap – prior 16:00 close → 09:30 open (shown for each session)', MK.rthGap)}</div>
+    <div class="mrow">Gap edges <select data-mkv="gapEdge"><option value="wick" ${MK.gapEdge !== 'co' ? 'selected' : ''}>candle wicks – prior candle's high/low → new candle's low/high</option><option value="co" ${MK.gapEdge === 'co' ? 'selected' : ''}>close → open (classic ICT)</option></select></div>
     <div class="mrow" style="color:var(--mut);font-size:11px">Gaps show the most recent ones (number on the right), boxed with their CE (midpoint), extended to the latest candle.</div>
     <div class="mh">Sessions (ET · charts 1H and below)</div>` +
     Object.entries(MK.sess).map(([k, s]) => `<div class="mrow"><b style="width:74px">${s.name}</b><input type="time" data-st="${k}.start" value="${s.start}">–<input type="time" data-st="${k}.end" value="${s.end}"></div>
@@ -3437,6 +3444,7 @@ $('#bMarkers').onclick = e => {
     if (t.dataset.mk) { const [a, b] = t.dataset.mk.split('.'); if (b) MK.sess[a][b] = t.checked; else MK[a] = t.checked; }
     if (t.dataset.ds !== undefined) MK.dayStart = t.value;
     if (t.dataset.mkn) MK[t.dataset.mkn] = +t.value;
+    if (t.dataset.mkv) MK[t.dataset.mkv] = t.value;
     if (t.dataset.st && t.value) { const [a, b] = t.dataset.st.split('.'); MK.sess[a][b] = t.value; }
     ls('markers3', MK); updatePriceLines(); syncDayBtn();
   };
