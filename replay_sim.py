@@ -3303,7 +3303,7 @@ function gapAt(c, t) {                                         // close of the l
   return {c: B.c[i - 1], o: B.o[i], t0: B.t[i - 1], t1: B.t[i]};
 }
 function gapBox(c, g, w, t, gp, col, name, lastT) {
-  const xs = X(c, t), xe = X(c, lastT) ?? w; if (xs == null || xs > w || xe < 0) return;
+  const xs = X(c, gp.t0 ?? t), xe = X(c, lastT) ?? w; if (xs == null || xs > w || xe < 0) return;   // starts at the prior session's closing candle
   const y1 = Y(c, gp.c), y2 = Y(c, gp.o); if (y1 == null || y2 == null) return;
   const xa = Math.max(xs, 0), xb = Math.min(xe, w), top = Math.min(y1, y2), ht = Math.max(Math.abs(y2 - y1), 1);
   g.globalAlpha = 0.16; g.fillStyle = col; g.fillRect(xa, top, xb - xa, ht); g.globalAlpha = 1;
@@ -3331,7 +3331,7 @@ function drawIctOpens(c, g, w, h, tfs, tA, tB, lastT) {
       let k = i - 1; while (k >= 0 && B.t[k] > o - 5 * 86400 && (tod(B.t[k]) >= 57600 || tod(B.t[k]) < 34200)) k--;
       if (k < 0 || B.t[k] <= o - 5 * 86400) continue;
       const xe = Math.min(d + 57600, lastT); if ((X(c, xe) ?? -1) < 0) continue;
-      gapBox(c, g, w, o, {c: B.c[k], o: B.o[i]}, '#66bb6a', 'RTH gap', xe);
+      gapBox(c, g, w, o, {c: B.c[k], o: B.o[i], t0: B.t[k], t1: B.t[i]}, '#66bb6a', 'RTH gap', xe);
     }
   }
   if (MK.mno && tfs < 86400) {                                 // New York midnight open, drawn across that day
