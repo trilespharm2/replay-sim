@@ -103,6 +103,12 @@ The simulator still runs on your PC; the phone is a screen for it.
 
 Only use `--lan` on a network you trust, such as home Wi-Fi. Anyone on that network can open the simulator.
 
+## ⇄ Compare symbols & SMT (replay)
+- **⇄ Compare** in the top bar lists your other data files (for example NQ next to ES). Tick one to load it; it runs on the same replay clock as the main symbol. Loaded files are remembered and reloaded when you resume.
+- Each chart's title then becomes a symbol picker, so a 2- or 4-chart layout can show ES and NQ side by side. Drawings stay with the symbol they were drawn on.
+- **Orders always go to the trading symbol**, the file chosen under *Symbol* when you start or resume a session; the order panel says which one. Compare charts are view-only: no positions, order lines or Insight on them.
+- **Markers → SMT divergence** marks where one symbol makes a higher high (red ▼) or lower low (green ▲) that the other doesn't, comparing swing points on the same timeframe. Pick the symbol to compare against (auto = the other one) and the swing size (candles each side that confirm a swing). It only uses candles up to the replay time.
+
 ## 💡 Insight (probability of profit)
 Click **💡 Insight**. A long/short position box appears on the chart next to a floating panel (drag the panel by its title).
 - **Drag the box's entry, stop and target handles** on the chart, or type the prices. The panel and the box stay in sync, and the probability recalculates after each change ("auto-update").

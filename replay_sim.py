@@ -1679,7 +1679,7 @@ def rules_loop():
 _TR1M = {}
 
 
-def candles_1m(pairs, T=None, sym=None):
+def candles_1m(pairs, T=None, sym=None, rsym=None):
     """For each (a, b): the last 1-minute candle that opened before a and the first one at/after b.
     Replay data respects the cursor T (no look-ahead); with sym, Tradier 1-minute bars are used."""
     if sym:
@@ -1688,7 +1688,7 @@ def candles_1m(pairs, T=None, sym=None):
             hit = _TR1M[sym] = (time.time(), tr_bars_tf(sym, "1m"))
         B = hit[1]; t = np.asarray(B["t"], dtype=np.int64); o, h, l, c = (np.asarray(B[k], dtype=float) for k in "ohlc"); ie = len(t)
     else:
-        d = APP["data"]; t, o, h, l, c = d.t, d.o, d.h, d.l, d.c
+        d = data_for(rsym); t, o, h, l, c = d.t, d.o, d.h, d.l, d.c
         ie = d.end_idx(T) if T else d.n
     out = []
     for a, b in pairs:
@@ -1906,9 +1906,52 @@ def dl_reload(path):
         raise ValueError("File not found: " + path)
     d = Data(load_csv(path))
     APP["data"], APP["csv"] = d, path
+    CMP.pop(cmp_key(path), None)            # it's the trading symbol now, not a compare symbol
     if APP.get("eng"):
         APP["eng"].d = d                     # keep the running session; it now reads the refreshed data
     return dict(ok=True, bars=d.n, first=int(d.t[0]), last=int(d.t[-1]), csv=os.path.basename(path))
+
+
+# ============================================================ compare symbols (view-only data on the same replay clock, e.g. for SMT)
+CMP = {}                                    # key (file name without .csv) -> dict(data, csv, name)
+NICE = {"usa500idxusd": "US500", "usatechidxusd": "NAS100", "usa30idxusd": "US30", "ussc2000idxusd": "US2000", "deuidxeur": "DAX",
+        "gbridxgbp": "FTSE", "dollaridxusd": "DXY", "xauusd": "XAUUSD", "xagusd": "XAGUSD", "lightcmdusd": "WTI", "btcusd": "BTCUSD"}
+
+
+def sym_name(path):
+    tok = re.split(r"[-_.]", os.path.basename(path or "").lower())[0]
+    return NICE.get(tok, tok.upper() or "SYMBOL")
+
+
+def cmp_key(path):
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+def cmp_list():
+    return dict(trade=dict(key=cmp_key(APP["csv"] or ""), name=sym_name(APP["csv"]), csv=os.path.basename(APP["csv"] or "")),
+                compare=[dict(key=k, name=v["name"], csv=os.path.basename(v["csv"]), first=int(v["data"].t[0]), last=int(v["data"].t[-1]), bars=v["data"].n)
+                         for k, v in CMP.items()])
+
+
+def cmp_load(path):
+    path = os.path.abspath(path or "")
+    if not os.path.exists(path):
+        raise ValueError("File not found: " + path)
+    if path == os.path.abspath(APP["csv"] or ""):
+        raise ValueError("That file is the trading symbol already.")
+    k = cmp_key(path)
+    if k not in CMP:
+        CMP[k] = dict(data=Data(load_csv(path)), csv=path, name=sym_name(path))
+    return cmp_list()
+
+
+def data_for(key):
+    """The trading symbol's data, or a loaded compare symbol's."""
+    if not key or key == cmp_key(APP["csv"] or ""):
+        return APP["data"]
+    if key not in CMP:
+        raise ValueError(f"Compare symbol {key} isn't loaded.")
+    return CMP[key]["data"]
 
 
 # ============================================================ HTTP server
@@ -1969,9 +2012,12 @@ class H(BaseHTTPRequestHandler):
                                             default_start=int(d.t[min(d.n - 1, int(np.searchsorted(d.t, d.t[0] + 45 * 86400)))])))
             if u.path == "/api/candles1m":
                 pairs = [tuple(int(x) for x in p.split(":")) for p in q.get("pairs", "").split(",") if ":" in p][:200]
-                return self._send(200, dict(c=candles_1m(pairs, int(q["T"]) if q.get("T") else None, (q.get("sym") or "").upper() or None)))
+                return self._send(200, dict(c=candles_1m(pairs, int(q["T"]) if q.get("T") else None, (q.get("sym") or "").upper() or None, q.get("rsym"))))
+            if u.path == "/api/compare":
+                return self._send(200, cmp_list())
             if u.path == "/api/bars":
                 T = int(q.get("T", e.T if e else d.t[-1]))
+                d = data_for(q.get("sym"))
                 return self._send(200, d.bars(q["tf"], T, int(q.get("n", 1500)),
                                               before=int(q["before"]) if "before" in q else None, sess=q.get("sess", "eth")))
             if u.path == "/api/state":
@@ -2049,6 +2095,11 @@ class H(BaseHTTPRequestHandler):
                     APP["eng"].csv = os.path.abspath(APP["csv"])
                     APP["eng"].save()
                 return self._send(200, dict(ok=True, state=APP["eng"].state(), drawings=APP["eng"].drawings, ui=APP["eng"].ui))
+            if u.path == "/api/compare/load":
+                return self._send(200, cmp_load(b.get("path")))
+            if u.path == "/api/compare/unload":
+                CMP.pop(b.get("key"), None)
+                return self._send(200, cmp_list())
             if u.path == "/api/data/fetch":
                 return self._send(200, dl_start(b))
             if u.path == "/api/data/cancel":
@@ -2102,7 +2153,7 @@ class H(BaseHTTPRequestHandler):
                 e.advance(newT)
                 out = dict(state=e.state(), bars={})
                 for c in b.get("charts", []):
-                    out["bars"][c["key"]] = d.bars(c["tf"], e.T, int(c.get("n", 1500)), since=c.get("since") if newT >= c.get("prevT", 0) else None,
+                    out["bars"][c["key"]] = data_for(c.get("sym")).bars(c["tf"], e.T, int(c.get("n", 1500)), since=c.get("since") if newT >= c.get("prevT", 0) else None,
                                                    sess=b.get("sess", "eth"))
                 if time.time() - getattr(e, "_saved_at", 0) > 20:
                     e._saved_at = time.time()
@@ -2287,6 +2338,7 @@ body.live #top .lvTitle{display:none}body.live #top #lvSym{width:110px}body.live
 body.live #top #lvConn{max-width:150px;overflow:hidden;text-overflow:ellipsis}
 #lcLegs table{width:100%;border-collapse:collapse;font-size:12px}#lcLegs td,#lcLegs th{padding:3px 6px;border-bottom:1px solid var(--line);text-align:right}#lcLegs td:first-child,#lcLegs th:first-child,#lcLegs td:nth-child(2),#lcLegs th:nth-child(2){text-align:left}
 tr.lvGrp td{background:var(--panel2);font-weight:600}tr.lvInGrp td:first-child{padding-left:18px}
+.chead .symSel{background:transparent;border:none;color:var(--txt);font-weight:700;font-size:inherit;padding:0 2px;max-width:150px}.chead .symSel option{color:#000}
 .chead .cnote{color:var(--mut);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 body.live .chead .sym{cursor:pointer;text-decoration:underline dotted}
 .lvTop{height:44px;display:flex;align-items:center;gap:6px;padding:0 8px;border-bottom:1px solid var(--line);background:var(--panel);white-space:nowrap;overflow-x:auto}
@@ -2393,6 +2445,7 @@ body.live .chead .sym{cursor:pointer;text-decoration:underline dotted}
   <button id="bInd">Indicators ▾</button>
   <button id="bDays" title="Daily separators + high/low lines on/off">Day H/L</button>
   <button id="bMarkers">Markers ▾</button>
+  <button id="bCmp" title="Load other symbols to compare with (e.g. ES vs NQ for SMT)">⇄ Compare</button>
   <button id="bTheme" title="Light / dark mode">☀</button>
   <button id="bSettings">⚙ Chart</button>
   <span class="sep"></span>
@@ -2436,7 +2489,7 @@ body.live .chead .sym{cursor:pointer;text-decoration:underline dotted}
   <div id="side">
     <button class="colBtn" data-col="side" data-name="Order panel"></button>
     <button id="sideClose">✕</button>
-    <h4>Quick order</h4>
+    <h4>Quick order <span class="k" id="tradeSym" style="font-weight:400"></span></h4>
     <div class="row"><label>Risk %</label><input id="qRisk" type="number" step="0.1" value="1"><label style="width:auto">SL pts</label><input id="qSl" type="number" step="0.5" value="10"></div>
     <div class="row"><label>R:R</label><input id="qRR" type="number" step="0.1" value="2"><label style="width:auto">Tag</label><input id="qTag" placeholder="setup"></div>
     <div class="qrow"><button class="sell" id="qSell">SELL<small id="qBid">—</small></button><button class="buy" id="qBuy">BUY<small id="qAsk">—</small></button></div>
@@ -2620,6 +2673,7 @@ const api = async (path, body, ms = 15000) => {
 };
 setInterval(() => { const c = new AbortController(), t = setTimeout(() => c.abort(), 3000);
   fetch('/api/ping', {cache: 'no-store', signal: c.signal}).then(r => setOffline(!r.ok)).catch(() => setOffline(true)).finally(() => clearTimeout(t)); }, 4000);
+let CMPL = {trade: {key: '', name: ''}, compare: []};      // trading symbol + loaded compare symbols (replay)
 const toast = (m, ms = 2600) => { const t = $('#toast'); t.textContent = m; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', ms); };
 const ls = (k, v) => { try { if (v === undefined) return JSON.parse(localStorage.getItem('rs_' + k)); localStorage.setItem('rs_' + k, JSON.stringify(v)); } catch (e) { return null; } };
 let SESS = ls('sess') || 'eth', SYMBOL = 'US500', START_FILES = [];
@@ -2647,7 +2701,7 @@ function setTheme(t, chartToo = true) {
 }
 // session / day markers + trade visibility (global, saved per browser)
 const DEF_MK = {daySep: false, dayHL: false, dayStart: '00:00', dayLabels: false, showOpen: true, showClosed: false,
-  mno: false, ndog: false, ndogN: 3, nwog: false, nwogN: 3, weekHL: false, dowLabels: false, rthGap: false, gapEdge: 'wick',
+  mno: false, ndog: false, ndogN: 3, nwog: false, nwogN: 3, weekHL: false, dowLabels: false, rthGap: false, gapEdge: 'wick', smt: false, smtRef: 'auto', smtK: 3,
   sess: {asia: {name: 'Asia', start: '20:00', end: '00:00', v: false, hl: false}, london: {name: 'London', start: '02:00', end: '05:00', v: false, hl: false},
          ny: {name: 'New York', start: '09:30', end: '16:00', v: false, hl: false}}};
 let MK = Object.assign({}, DEF_MK, ls('markers3') || {}); MK.showClosed = false;   // closed trades always start hidden MK.sess = Object.assign({}, DEF_MK.sess, MK.sess || {});
@@ -2723,7 +2777,7 @@ function buildLayout(lay) {
     const sym = LIVE ? (cfg.sym || ['SPY', 'QQQ', 'IWM', 'DIA'][i]) : null;
     const cell = document.createElement('div'); cell.className = 'cell';
     if (lay === '3' && i === 0) cell.style.gridRow = '1 / span 2';
-    cell.innerHTML = `<div class="chead"><span class="sym" ${LIVE ? 'title="Click, then type a symbol in the search box at the top"' : ''}>${LIVE ? sym : SYMBOL}</span><select class="tfSel">${Object.keys(TFMIN).map(t => `<option ${t === cfg.tf ? 'selected' : ''}>${t}</option>`).join('')}</select><span class="ohlc"></span><span class="cnote"></span></div><div class="cbody"></div>`;
+    cell.innerHTML = `<div class="chead"><span class="sym" ${LIVE ? 'title="Click, then type a symbol in the search box at the top"' : ''}>${LIVE ? sym : SYMBOL}</span><select class="symSel hidden" title="Symbol shown on this chart (orders always go to the trading symbol)"></select><select class="tfSel">${Object.keys(TFMIN).map(t => `<option ${t === cfg.tf ? 'selected' : ''}>${t}</option>`).join('')}</select><span class="ohlc"></span><span class="cnote"></span></div><div class="cbody"></div>`;
     g.appendChild(cell);
     const body = cell.querySelector('.cbody');
     const chart = LW.createChart(body, chartOpts());
@@ -2739,14 +2793,17 @@ function buildLayout(lay) {
     chart.subscribeCrosshairMove(prm => onCross(c, prm));
     chart.timeScale().subscribeVisibleLogicalRangeChange(r => { if (r && r.from < 30) loadOlder(c); });
     if (LIVE) cell.querySelector('.sym').onclick = () => { setActive(i); $('#lvSym').select(); };
+    else { c.sym = CMPL.compare.some(x => x.key === cfg.csym) ? cfg.csym : null;
+      cell.querySelector('.symSel').onchange = ev => { c.sym = ev.target.value || null; c.ref = null; saveChartCfg(); symHeads(); loadChart(c); }; }
     attachMouse(c);
   }
   activeIdx = Math.min(activeIdx, n - 1); setActive(activeIdx);
+  if (!LIVE) symHeads();
   ls(LIVE ? 'lvLayout' : 'layout', lay);
 }
 function saveChartCfg() {
   const key = LIVE ? 'lvCharts' : 'charts', prev = ls(key) || [];
-  charts.forEach(c => prev[c.i] = Object.assign({tf: c.tf, inds: c.inds.map(d => ({type: d.type, p: d.p, color: d.color}))}, LIVE ? {sym: c.sym} : {}));
+  charts.forEach(c => prev[c.i] = Object.assign({tf: c.tf, inds: c.inds.map(d => ({type: d.type, p: d.p, color: d.color}))}, LIVE ? {sym: c.sym} : {csym: c.sym || null}));
   ls(key, prev);
 }
 function setActive(i) {
@@ -2781,7 +2838,7 @@ async function loadChart(c) {
   const gen = c.gen = (c.gen || 0) + 1;                  // newer loads (e.g. another TF change) win
   c.loading = true; c.noMore = false;
   try {
-    const tReq = T, b = await api(`/api/bars?tf=${c.tf}&T=${T}&n=1500&sess=${SESS}`);
+    const tReq = T, b = await api(`/api/bars?tf=${c.tf}&T=${T}&n=1500&sess=${SESS}&sym=${encodeURIComponent(c.sym || '')}`);
     if (gen !== c.gen) return;
     if (tReq !== T) { c.loading = false; return loadChart(c); }   // replay moved while loading
     setBars(c, b); c.prevT = T;
@@ -2795,7 +2852,7 @@ async function loadOlder(c) {
   c.loadingOlder = true;
   const gen = c.gen, tf = c.tf, first = c.bars.t[0];
   try {
-    const b = await api(`/api/bars?tf=${tf}&T=${T}&n=1500&before=${first}&sess=${SESS}`);
+    const b = await api(`/api/bars?tf=${tf}&T=${T}&n=1500&before=${first}&sess=${SESS}&sym=${encodeURIComponent(c.sym || '')}`);
     if (gen !== c.gen || tf !== c.tf || c.bars.t[0] !== first) return;   // timeframe/session changed meanwhile – drop it
     if (!b.t.length) { c.noMore = true; return; }
     const r = c.chart.timeScale().getVisibleLogicalRange();
@@ -2808,7 +2865,7 @@ async function move(body) {
   if (busy || LIVE) return; busy = true;
   try {
     body.sess = SESS;
-    body.charts = charts.filter(c => !c.loading).map(c => ({key: c.i, tf: c.tf, since: c.bars.t.length ? c.bars.t[c.bars.t.length - 1] : null, prevT: c.prevT}));
+    body.charts = charts.filter(c => !c.loading).map(c => ({key: c.i, sym: c.sym || null, tf: c.tf, since: c.bars.t.length ? c.bars.t[c.bars.t.length - 1] : null, prevT: c.prevT}));
     const prevT = T;
     const r = await api('/api/move', body);
     S = r.state; T = S.T;
@@ -3017,7 +3074,7 @@ function drawAll() {
     if (c.inds.some(x => x.type === 'levels')) drawLevels(c, g, w);
     drawMarkers(c, g, w, h);
     drawTrades(c, g, w);
-    for (const d of drawings.concat(pending ? [pending] : [])) { if (LIVE && d.sym && d.sym !== c.sym) continue; drawOne(c, g, d, w, h, d === selected); }
+    for (const d of drawings.concat(pending ? [pending] : [])) { if (LIVE ? (d.sym && d.sym !== c.sym) : ((d.sym || null) !== (c.sym || null))) continue; drawOne(c, g, d, w, h, d === selected); }
     g.restore();
   }
   requestAnimationFrame(drawAll);
@@ -3075,7 +3132,7 @@ function hitTest(c, x, y) {
   const {w, h} = paneDims(c);
   for (let k = drawings.length - 1; k >= 0; k--) {
     const d = drawings[k], a = d.pts[0], b = d.pts[1];
-    if (LIVE && d.sym && d.sym !== c.sym) continue;                 // live: each symbol keeps its own drawings
+    if (LIVE ? (d.sym && d.sym !== c.sym) : ((d.sym || null) !== (c.sym || null))) continue;   // each symbol keeps its own drawings
     const x1 = X(c, a.t), y1 = Y(c, a.p), x2 = X(c, b.t), y2 = Y(c, b.p);
     const near = (hx, hy) => hx != null && hy != null && Math.hypot(x - hx, y - hy) < HT * 1.5;
     if (d.type === 'ictline' || d.type === 'ictbox') { const r_ = hitIct(c, d, x, y, w); if (r_) return r_; continue; }
@@ -3118,7 +3175,7 @@ function attachMouse(c) {
       if (pending) {                                   // second tap of a two-point tool
         pending.pts[1] = p; drawings.push(pending); selected = pending; pending = null; showSel(); finishTool(); return true;
       }
-      const d = newDrawing(tool, p); if (!d) return true; if (LIVE) d.sym = c.sym; pending = d;
+      const d = newDrawing(tool, p); if (!d) return true; if (LIVE || c.sym) d.sym = c.sym; pending = d;
       if (NEED[tool] === 1) { drawings.push(d); pending = null; selected = d; showSel(); finishTool(); }
       else { lock(true); drag = {mode: 'create', d}; }
       return true;
@@ -3203,7 +3260,7 @@ function showSel() {
   const f = $('#selFloat'); f.classList.toggle('show', !!selected);
   if (selected) {
     const pos = selected.type === 'long' || selected.type === 'short';
-    f.innerHTML = `<button id="sfDel">🗑 Delete</button>${pos && !LIVE ? `<button class="${selected.type === 'long' ? 'buy' : 'sell'}" id="sfSend">Send order</button>` : ''}<button id="sfX">✕</button>`;
+    f.innerHTML = `<button id="sfDel">🗑 Delete</button>${pos && !LIVE && !selected.sym ? `<button class="${selected.type === 'long' ? 'buy' : 'sell'}" id="sfSend">Send order</button>` : ''}<button id="sfX">✕</button>`;
     $('#sfDel').onclick = deleteSel; $('#sfX').onclick = () => { selected = null; showSel(); };
     if ($('#sfSend')) $('#sfSend').onclick = () => sendPosition(selected, 'auto');
   }
@@ -3250,7 +3307,7 @@ async function sendPosition(d, how) {
 function ctxMenu(x, y, d) {
   closeMenus(); const m = document.createElement('div'); m.className = 'menu'; m.style.left = x + 'px'; m.style.top = y + 'px';
   const items = [['Delete', deleteSel], ['Clone', () => { const k = JSON.parse(JSON.stringify(d)); k.id = Math.random(); drawings.push(k); selected = k; saveDrawings(); }]];
-  if ((d.type === 'long' || d.type === 'short') && !LIVE) items.unshift(['Send as order', () => sendPosition(d, 'auto')]);
+  if ((d.type === 'long' || d.type === 'short') && !LIVE && !d.sym) items.unshift(['Send as order', () => sendPosition(d, 'auto')]);
   items.forEach(([t, f]) => { const it = document.createElement('div'); it.textContent = t; it.onclick = () => { closeMenus(); f(); }; m.appendChild(it); });
   document.body.appendChild(m); clampMenu(m);
 }
@@ -3260,11 +3317,11 @@ function clampMenu(m) {
   const top = Math.max(4, Math.min(r.top, innerHeight - 60)); m.style.top = top + 'px'; m.style.maxHeight = (innerHeight - top - 8) + 'px';
 }
 function closeMenus() { $$('.menu').forEach(m => m.remove()); }
-document.addEventListener('mousedown', e => { if (!e.target.closest('.menu') && !e.target.closest('#bGoto') && !e.target.closest('#bInd') && !e.target.closest('#bMarkers') && !e.target.closest('#tools [data-tool=ict]')) closeMenus(); });
+document.addEventListener('mousedown', e => { if (!e.target.closest('.menu') && !e.target.closest('#bGoto') && !e.target.closest('#bInd') && !e.target.closest('#bMarkers') && !e.target.closest('#bCmp') && !e.target.closest('#tools [data-tool=ict]')) closeMenus(); });
 
 // overlay extras
 function drawTrades(c, g, w) {
-  if (!S || LIVE) return;
+  if (!S || LIVE || c.sym) return;
   for (const tr of (MK.showClosed ? S.trades : [])) {
     if (isHidden(tr.id)) continue;
     const x1 = X(c, tr.entry_time), x2 = X(c, tr.exit_time), y1 = Y(c, tr.entry), y2 = Y(c, tr.exit);
@@ -3287,7 +3344,7 @@ function drawTrades(c, g, w) {
   }
 }
 function drawLevels(c, g, w) {
-  if (!S || !S.levels || LIVE) return;
+  if (!S || !S.levels || LIVE || c.sym) return;
   const colors = {PDH: '#e91e63', PDL: '#e91e63', 'Asia H': STYLE.sessAsia, 'Asia L': STYLE.sessAsia, 'London H': STYLE.sessLondon, 'London L': STYLE.sessLondon,
     'Midnight open': '#bdbdbd', 'Day open (18:00)': '#757575', 'NY open 09:30': STYLE.sessNY};
   for (const [k, v] of Object.entries(S.levels)) {
@@ -3328,7 +3385,7 @@ const weekStart = (t, off) => Math.floor((t + WK_OFF + off) / WK) * WK - WK_OFF 
 const G1 = new Map(); let G1q = new Map(), G1timer = null;
 const g1Stamp = () => LIVE ? Math.floor(Date.now() / 60000) : T;
 function g1(c, a, b) {                                         // → {t0,o0,h0,l0,c0, t1,o1,h1,l1,c1} or null while loading / not available
-  const src = LIVE ? 'L:' + c.sym : 'R', key = `${src}|${a}|${b}`, v = G1.get(key);
+  const src = LIVE ? 'L:' + c.sym : 'R:' + (c.sym || ''), key = `${src}|${a}|${b}`, v = G1.get(key);
   if (v && v.ok) return v.d;
   if (v && (v.pending || v.at === g1Stamp())) return null;
   G1.set(key, {pending: true});
@@ -3343,7 +3400,7 @@ async function g1Flush() {
     try {
       for (let k = 0; k < pairs.length; k += 150) {
         const ch = pairs.slice(k, k + 150);
-        const r = await api(`/api/candles1m?pairs=${ch.join(',')}` + (src === 'R' ? `&T=${T}` : `&sym=${encodeURIComponent(src.slice(2))}`));
+        const r = await api(`/api/candles1m?pairs=${ch.join(',')}` + (src.startsWith('R:') ? `&T=${T}&rsym=${encodeURIComponent(src.slice(2))}` : `&sym=${encodeURIComponent(src.slice(2))}`));
         ch.forEach((p, i) => G1.set(`${src}|${p.replace(':', '|')}`, r.c[i] ? {ok: true, d: r.c[i]} : {at: g1Stamp()}));
       }
     } catch (e) { pairs.forEach(p => G1.set(`${src}|${p.replace(':', '|')}`, {at: g1Stamp()})); }
@@ -3373,8 +3430,48 @@ function gapBox(c, g, w, t, gp, col, name, lastT) {
   g.strokeStyle = col; g.lineWidth = 1; g.setLineDash([2, 3]); g.beginPath(); g.moveTo(xa, (y1 + y2) / 2); g.lineTo(xb, (y1 + y2) / 2); g.stroke(); g.setLineDash([]);
   label(g, xa + 3, top - 3, `${name} ${fmtT(t).slice(5, 10)} · CE ${fp((gp.c + gp.o) / 2)}`, col);
 }
+// ---- SMT divergence: swing highs/lows of this chart vs another symbol on the same timeframe and replay time
+function smtRefKey(c) {
+  if (LIVE || !CMPL.compare.length) return null;
+  const own = c.sym || '', auto = own === '' ? CMPL.compare[0].key : '';
+  let k = MK.smtRef === '_trade' ? '' : (MK.smtRef && MK.smtRef !== 'auto' ? MK.smtRef : auto);
+  if (k !== '' && !CMPL.compare.some(x => x.key === k)) k = auto;
+  return k === own ? auto : k;
+}
+function smtRef(c) {
+  const k = smtRefKey(c); if (k === null) return null;
+  const R = c.ref;
+  if (R && R.key === k && R.tf === c.tf && R.T === T && R.sess === SESS) return R.b;
+  if (!c.refPending) {
+    c.refPending = true; const want = {key: k, tf: c.tf, T, sess: SESS};
+    api(`/api/bars?tf=${c.tf}&T=${T}&n=1500&sess=${SESS}&sym=${encodeURIComponent(k)}`).then(b => { c.ref = Object.assign(want, {b}); })
+      .catch(() => {}).finally(() => { c.refPending = false; drawAll(); });
+  }
+  return R && R.key === k && R.tf === c.tf ? R.b : null;          // previous step's data while the new one loads
+}
+function drawSMT(c, g, w) {
+  const B = smtRef(c), A = c.bars; if (!B || !B.t.length || A.t.length < 12) return;
+  const k = MK.smtK || 3, n = A.t.length, rk = smtRefKey(c), name = rk === '' ? SYMBOL : (CMPL.compare.find(x => x.key === rk)?.name || rk);
+  const win = (t0, t1, hi) => { let v = hi ? -Infinity : Infinity; for (let i = lb(B.t, t0); i < B.t.length && B.t[i] <= t1; i++) v = hi ? Math.max(v, B.h[i]) : Math.min(v, B.l[i]); return isFinite(v) ? v : null; };
+  const piv = hi => { const out = []; for (let i = Math.max(k, n - 400); i < n - 1 - k; i++) {   // confirmed by k closed candles on each side
+      let ok = true; for (let j = 1; j <= k && ok; j++) ok = hi ? (A.h[i] > A.h[i - j] && A.h[i] >= A.h[i + j]) : (A.l[i] < A.l[i - j] && A.l[i] <= A.l[i + j]);
+      if (ok) out.push(i); } return out; };
+  for (const hi of [true, false]) {
+    const P = piv(hi);
+    for (let q = 1; q < P.length; q++) {
+      const i1 = P[q - 1], i2 = P[q], a1 = hi ? A.h[i1] : A.l[i1], a2 = hi ? A.h[i2] : A.l[i2];
+      const b1 = win(A.t[i1 - k], A.t[i1 + k], hi), b2 = win(A.t[i2 - k], A.t[i2 + k], hi); if (b1 == null || b2 == null) continue;
+      if ((hi ? a2 > a1 : a2 < a1) === (hi ? b2 > b1 : b2 < b1)) continue;      // both made (or both failed) the new extreme – no divergence
+      const x1 = X(c, A.t[i1]), x2 = X(c, A.t[i2]); if (x1 == null || x2 == null || x2 < 0 || x1 > w) continue;
+      const y1 = Y(c, a1), y2 = Y(c, a2), col = hi ? '#ef5350' : '#26a69a';
+      g.strokeStyle = col; g.lineWidth = 2; g.setLineDash([]); g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke();
+      label(g, x2 + 4, hi ? y2 - 4 : y2 + 12, `SMT ${hi ? '▼' : '▲'} vs ${name}`, col);
+    }
+  }
+}
 function drawIctOpens(c, g, w, h, tfs, tA, tB, lastT) {
   const B = c.bars, now = B.t.at(-1);
+  if (MK.smt) drawSMT(c, g, w);
   if (MK.nwog) {                                               // Friday close → Sunday 18:00 ET open, last N weeks, extended right
     let ws = weekStart(now, 6 * 3600), n = 0;
     for (let k = 0; k < 12 && n < (MK.nwogN || 3); k++, ws -= WK) { const gp = gapAt(c, ws); if (!gp) continue; n++; gapBox(c, g, w, ws, gp, '#ab47bc', 'NWOG', lastT); }
@@ -3475,6 +3572,47 @@ function drawMarkers(c, g, w, h) {
     }
   }
 }
+function symHeads() {                                          // symbol pickers in chart titles + order-panel label
+  const many = CMPL.compare.length > 0;
+  charts.forEach(c => {
+    if (LIVE) return;
+    const sp = c.cell.querySelector('.sym'), sel = c.cell.querySelector('.symSel'); if (!sel) return;
+    sel.innerHTML = `<option value="">${SYMBOL} ✓</option>` + CMPL.compare.map(x => `<option value="${x.key}">${x.name}</option>`).join('');
+    sel.value = c.sym || ''; sel.classList.toggle('hidden', !many); sp.classList.toggle('hidden', many);
+  });
+  $('#tradeSym').textContent = many ? `· orders go to ${SYMBOL}` : '';
+}
+async function cmpRefresh() { try { CMPL = await api('/api/compare'); } catch (e) {} if (CMPL.trade.name) SYMBOL = CMPL.trade.name; symHeads(); }
+async function cmpRestore() {                                   // reload last session's compare files, put them back on their charts
+  for (const p of ls('cmpFiles') || []) { try { await api('/api/compare/load', {path: p}, 120000); } catch (e) {} }
+  await cmpRefresh();
+  const cfg = ls('charts') || [];
+  for (const c of charts) { const k = cfg[c.i]?.csym; if (k && CMPL.compare.some(x => x.key === k) && c.sym !== k) { c.sym = k; symHeads(); loadChart(c); } }
+}
+$('#bCmp').onclick = async e => {
+  closeMenus(); const m = document.createElement('div'); m.className = 'menu'; const r = e.target.getBoundingClientRect(); m.style.left = r.left + 'px'; m.style.top = r.bottom + 4 + 'px';
+  m.innerHTML = '<div class="mrow">Loading…</div>'; document.body.appendChild(m);
+  const [L, F] = await Promise.all([api('/api/compare'), api('/api/data/files')]); CMPL = L;
+  const stem = p => p.split(/[\\/]/).pop().replace(/\.csv$/i, ''), day = t => fmtT(t).slice(0, 10);
+  const others = (F.files || []).filter(f => !f.current);
+  m.innerHTML = `<div class="mh">Trading symbol</div><div class="mrow"><b>${L.trade.name}</b>&nbsp;<span class="k">${L.trade.csv}</span></div>
+    <div class="mrow" style="color:var(--mut);font-size:11px;max-width:420px">Orders, positions and stats use this symbol. To trade a different one, choose it under <b>Symbol</b> when you start or resume a session.</div>
+    <div class="mh">Compare with (view only, same replay clock)</div>` +
+    (others.length ? others.map(f => `<div class="mrow"><label><input type="checkbox" data-cmp="${f.path}" ${L.compare.some(x => x.key === stem(f.path)) ? 'checked' : ''}> ${f.symbol} ${f.price} <span class="k">${f.first ? day(f.first) + ' → ' + day(f.last) : ''} · ${f.mb} MB</span></label></div>`).join('')
+      : '<div class="mrow k">No other data files – download one with 📥 Data.</div>') +
+    `<div class="mrow" style="color:var(--mut);font-size:11px;max-width:420px">Then choose the symbol in a chart's title. For divergences turn on <b>SMT</b> in Markers. Loading a large file takes a few seconds.</div>`;
+  clampMenu(m);
+  m.querySelectorAll('[data-cmp]').forEach(cb => cb.onchange = async () => {
+    const path = cb.dataset.cmp; cb.disabled = true;
+    try {
+      CMPL = cb.checked ? await api('/api/compare/load', {path}, 180000) : await api('/api/compare/unload', {key: stem(path)});
+      ls('cmpFiles', CMPL.compare.map(x => others.find(f => stem(f.path) === x.key)?.path).filter(Boolean));
+      charts.forEach(c => { if (c.sym && !CMPL.compare.some(x => x.key === c.sym)) { c.sym = null; loadChart(c); } });
+      symHeads(); saveChartCfg(); toast(cb.checked ? 'Loaded – pick it in a chart title.' : 'Removed.');
+    } catch (err) { cb.checked = !cb.checked; toast(err.message, 5000); }
+    cb.disabled = false;
+  });
+};
 $('#bMarkers').onclick = e => {
   closeMenus(); const m = document.createElement('div'); m.className = 'menu'; const r = e.target.getBoundingClientRect(); m.style.left = r.left + 'px'; m.style.top = r.bottom + 4 + 'px';
   const cb = (k, txt, v) => `<label><input type="checkbox" data-mk="${k}" ${v ? 'checked' : ''}> ${txt}</label>`;
@@ -3490,6 +3628,11 @@ $('#bMarkers').onclick = e => {
     <div class="mrow">${cb('rthGap', 'RTH gap – prior 16:00 close → 09:30 open (shown for each session)', MK.rthGap)}</div>
     <div class="mrow">Gap edges <select data-mkv="gapEdge"><option value="wick" ${MK.gapEdge !== 'co' ? 'selected' : ''}>full 1m candles – gap up: close candle low → open candle high (down: high → low)</option><option value="co" ${MK.gapEdge === 'co' ? 'selected' : ''}>close → open of the 1m candles (classic ICT)</option></select></div>
     <div class="mrow" style="color:var(--mut);font-size:11px">Gaps show the most recent ones (number on the right), boxed with their CE (midpoint), extended to the latest candle.</div>
+    <div class="mh">SMT divergence (replay · load a symbol with ⇄ Compare)</div>
+    <div class="mrow">${cb('smt', 'Mark SMT divergences between swing highs / lows', MK.smt)}</div>
+    <div class="mrow">Compare against <select data-mkv="smtRef"><option value="auto" ${!MK.smtRef || MK.smtRef === 'auto' ? 'selected' : ''}>auto – the other symbol</option><option value="_trade" ${MK.smtRef === '_trade' ? 'selected' : ''}>${SYMBOL} (trading)</option>${CMPL.compare.map(x => `<option value="${x.key}" ${MK.smtRef === x.key ? 'selected' : ''}>${x.name}</option>`).join('')}</select>
+      &nbsp;Swing size <select data-mkn="smtK">${[2, 3, 4, 5].map(n => `<option ${n === (MK.smtK || 3) ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
+    <div class="mrow" style="color:var(--mut);font-size:11px;max-width:420px">Red ▼ = one symbol made a higher high, the other didn't (bearish). Green ▲ = one made a lower low, the other didn't (bullish). Swings are confirmed by that many closed candles on each side, so nothing uses future candles.</div>
     <div class="mh">Sessions (ET · charts 1H and below)</div>` +
     Object.entries(MK.sess).map(([k, s]) => `<div class="mrow"><b style="width:74px">${s.name}</b><input type="time" data-st="${k}.start" value="${s.start}">–<input type="time" data-st="${k}.end" value="${s.end}"></div>
       <div class="mrow" style="padding-left:88px">${cb(k + '.v', 'Open/close lines', s.v)} ${cb(k + '.hl', 'High / low', s.hl)}</div>`).join('') +
@@ -3516,7 +3659,7 @@ $('#bTheme').onclick = () => setTheme(THEME === 'light' ? 'dark' : 'light');
 function updatePriceLines() {
   for (const c of charts) {
     c.priceLines.forEach(l => c.cs.removePriceLine(l)); c.priceLines = [];
-    if (!S || LIVE) continue;
+    if (!S || LIVE || c.sym) continue;
     const add = (price, color, title, style = 0) => c.priceLines.push(c.cs.createPriceLine({price, color, lineWidth: 1, lineStyle: style, axisLabelVisible: true, title}));
     if (!MK.showOpen) continue;
     for (const p of S.positions) {
@@ -3860,7 +4003,7 @@ function insRender(r) {
     navigator.clipboard.writeText(txt).then(() => toast('Copied – paste into Claude for a second opinion'), () => toast('Copy failed'));
   };
 }
-$('#bInsight').onclick = insOpen;
+$('#bInsight').onclick = () => charts[activeIdx]?.sym ? toast(`Insight works on the trading symbol – click a ${SYMBOL} chart first.`) : insOpen();
 $('#insClose').onclick = () => insCloseAll(false);
 $('#insGo').onclick = insRun;
 $('#insSide').onclick = e => { if (e.target.dataset.v) { insSide(e.target.dataset.v); const s = $('#insSl').value, t = $('#insTp').value; if (s && t) { const en = insEntry(); $('#insSl').value = (2 * en - +s).toFixed(DEC); $('#insTp').value = (2 * en - +t).toFixed(DEC); } insPts(); insToDrawing(); insAuto(); } };
@@ -3919,7 +4062,7 @@ $('#insTf').addEventListener('change', () => { if ($('#fsTf').value !== 'Any') $
 
 // ---------------------------------------------------------------- 📡 Live trading (Tradier sandbox) – OptionAlpha-style New Position
 // Tradier mode lives on the main screen: its bar joins the top bar, account + order panels sit around the shared charts
-['clock', 'live', 'bBack', 'bPlay', 'bFwd', 'stepTf', 'speed', 'bLive', 'bGoto', 'bSess', 'bData', 'bLiveTr', 'bInsight', 'bFinal'].forEach(id => $('#' + id)?.classList.add('replayOnly'));
+['clock', 'live', 'bBack', 'bPlay', 'bFwd', 'stepTf', 'speed', 'bLive', 'bGoto', 'bSess', 'bData', 'bLiveTr', 'bInsight', 'bFinal', 'bCmp'].forEach(id => $('#' + id)?.classList.add('replayOnly'));
 (() => {
   const top = $('#top'), lt = $('.lvTop'), acct = $('.lvAcct'), side = $('.lvSide.oa'), back = $('#lvBack');
   [lt, acct, side, back].forEach(e => e.classList.add('liveOnly'));
@@ -4713,8 +4856,10 @@ async function start(body) {
   if (!body.resume && $('#sTf').value && charts[0]) { charts[0].tf = $('#sTf').value; const sel = charts[0].cell.querySelector('.tfSel'); if (sel) sel.value = charts[0].tf; saveChartCfg(); }
   S = r.state; T = S.T; drawings = (r.drawings || []).filter(d => !d.insight); UI = Object.assign({hidden: []}, r.ui || {});
   $('#startModal').classList.add('hidden');
+  await cmpRefresh(); $$('.chead .sym').forEach(e => e.textContent = SYMBOL);
   for (const c of charts) await loadChart(c);
   renderState(); ticketChanged();
+  cmpRestore();
 }
 $('#sGo').onclick = () => { const v = $('#sDate').value; if (!v) return toast('Pick a start date'); const f = START_FILES[+$('#sFile').value]; start({csv: f ? f.path : undefined, T: Date.parse(v + ':00Z') / 1000, balance: +$('#sBal').value, spread: +$('#sSpread').value, pv: +$('#sPv').value, commission: +$('#sComm').value}); };
 $('#sResume').onclick = () => start({resume: true});
