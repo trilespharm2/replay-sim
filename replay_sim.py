@@ -1676,6 +1676,30 @@ def rules_loop():
             RULES["last_error"] = str(ex)
 
 
+_TR1M = {}
+
+
+def candles_1m(pairs, T=None, sym=None):
+    """For each (a, b): the last 1-minute candle that opened before a and the first one at/after b.
+    Replay data respects the cursor T (no look-ahead); with sym, Tradier 1-minute bars are used."""
+    if sym:
+        hit = _TR1M.get(sym)
+        if not hit or time.time() - hit[0] > 30:
+            hit = _TR1M[sym] = (time.time(), tr_bars_tf(sym, "1m"))
+        B = hit[1]; t = np.asarray(B["t"], dtype=np.int64); o, h, l, c = (np.asarray(B[k], dtype=float) for k in "ohlc"); ie = len(t)
+    else:
+        d = APP["data"]; t, o, h, l, c = d.t, d.o, d.h, d.l, d.c
+        ie = d.end_idx(T) if T else d.n
+    out = []
+    for a, b in pairs:
+        i0 = int(np.searchsorted(t, a, "left")) - 1; i1 = int(np.searchsorted(t, b, "left"))
+        if i0 < 0 or i1 >= ie or i0 >= ie:
+            out.append(None); continue
+        out.append(dict(t0=int(t[i0]), o0=float(o[i0]), h0=float(h[i0]), l0=float(l[i0]), c0=float(c[i0]),
+                        t1=int(t[i1]), o1=float(o[i1]), h1=float(h[i1]), l1=float(l[i1]), c1=float(c[i1])))
+    return out
+
+
 # ============================================================ Dukascopy 1-minute downloader (uses the dukascopy-node CLI)
 DL = dict(state="idle", log=[], proc=None, target=None, msg="", rows_new=0, rows_total=0, overwritten=0)
 
@@ -1943,6 +1967,9 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, dict(first=int(d.t[0]), last=int(d.t[-1]), tfs=list(TFS), csv=os.path.basename(APP["csv"]), csv_path=os.path.abspath(APP["csv"]),
                                             bars=d.n, saved=saved, active=e is not None, dec=d.dec,
                                             default_start=int(d.t[min(d.n - 1, int(np.searchsorted(d.t, d.t[0] + 45 * 86400)))])))
+            if u.path == "/api/candles1m":
+                pairs = [tuple(int(x) for x in p.split(":")) for p in q.get("pairs", "").split(",") if ":" in p][:200]
+                return self._send(200, dict(c=candles_1m(pairs, int(q["T"]) if q.get("T") else None, (q.get("sym") or "").upper() or None)))
             if u.path == "/api/bars":
                 T = int(q.get("T", e.T if e else d.t[-1]))
                 return self._send(200, d.bars(q["tf"], T, int(q.get("n", 1500)),
@@ -3297,15 +3324,47 @@ function hseg(g, xa, xb, y, col, txt, lw = 1.5) { if (y == null) return; g.strok
 // ---- ICT opens & gaps (MNO, NDOG, NWOG) and week high/low – built only from bars already on the chart (no look-ahead)
 const WK = 7 * 86400, WK_OFF = 3 * 86400;                    // epoch day 0 was a Thursday; +3 days lines weeks up on Monday 00:00
 const weekStart = (t, off) => Math.floor((t + WK_OFF + off) / WK) * WK - WK_OFF - off;
-function gapAt(c, t) {                                         // close of the last bar before t, open of the first bar at/after t
+// gaps are measured on the 1-minute candles either side (e.g. 15:59 and 09:30), whatever the chart's timeframe
+const G1 = new Map(); let G1q = new Map(), G1timer = null;
+const g1Stamp = () => LIVE ? Math.floor(Date.now() / 60000) : T;
+function g1(c, a, b) {                                         // → {t0,o0,h0,l0,c0, t1,o1,h1,l1,c1} or null while loading / not available
+  const src = LIVE ? 'L:' + c.sym : 'R', key = `${src}|${a}|${b}`, v = G1.get(key);
+  if (v && v.ok) return v.d;
+  if (v && (v.pending || v.at === g1Stamp())) return null;
+  G1.set(key, {pending: true});
+  if (!G1q.has(src)) G1q.set(src, new Set()); G1q.get(src).add(`${a}:${b}`);
+  clearTimeout(G1timer); G1timer = setTimeout(g1Flush, 30);
+  return null;
+}
+async function g1Flush() {
+  const q = G1q; G1q = new Map();
+  for (const [src, set] of q) {
+    const pairs = [...set];
+    try {
+      for (let k = 0; k < pairs.length; k += 150) {
+        const ch = pairs.slice(k, k + 150);
+        const r = await api(`/api/candles1m?pairs=${ch.join(',')}` + (src === 'R' ? `&T=${T}` : `&sym=${encodeURIComponent(src.slice(2))}`));
+        ch.forEach((p, i) => G1.set(`${src}|${p.replace(':', '|')}`, r.c[i] ? {ok: true, d: r.c[i]} : {at: g1Stamp()}));
+      }
+    } catch (e) { pairs.forEach(p => G1.set(`${src}|${p.replace(':', '|')}`, {at: g1Stamp()})); }
+  }
+  drawAll();
+}
+function gap1m(c, a, b) {                                      // 1-minute candle before a and at/after b, as gap edges
+  const d = g1(c, a, b); if (!d) return null;
+  return {c: d.c0, o: d.o1, t0: d.t0, t1: d.t1, h0: d.h0, l0: d.l0, h1: d.h1, l1: d.l1};
+}
+function gapAt(c, t) {                                         // last 1m candle before boundary t, first 1m candle of the next session
   const B = c.bars, i = lb(B.t, t); if (i <= 0 || i >= B.t.length) return null;
   if (B.t[i] - t > 4 * 86400 || t - B.t[i - 1] > 4 * 86400) return null;   // long holiday / data hole
-  return {c: B.c[i - 1], o: B.o[i], t0: B.t[i - 1], t1: B.t[i], h0: B.h[i - 1], l0: B.l[i - 1], h1: B.h[i], l1: B.l[i]};
+  return gap1m(c, Math.min(t, B.t[i]), B.t[i]);
 }
 function gapBox(c, g, w, t, gp, col, name, lastT) {
   const xs = X(c, gp.t0 ?? t), xe = X(c, lastT) ?? w; if (xs == null || xs > w || xe < 0) return;   // starts at the prior session's closing candle
   let e1 = gp.c, e2 = gp.o;
-  if (MK.gapEdge !== 'co' && gp.h0 != null) { e1 = gp.h0; e2 = gp.l1; }   // wick edges: closing candle's high → opening candle's low
+  if (MK.gapEdge !== 'co' && gp.h0 != null) {                // full range of both 1m candles: gap up = 15:59 low → 09:30 high, gap down = 15:59 high → 09:30 low
+    const up = gp.o >= gp.c; e1 = up ? Math.min(gp.l0, gp.l1) : Math.max(gp.h0, gp.h1); e2 = up ? Math.max(gp.h0, gp.h1) : Math.min(gp.l0, gp.l1);
+  }
   gp = Object.assign({}, gp, {c: e1, o: e2});
   const y1 = Y(c, gp.c), y2 = Y(c, gp.o); if (y1 == null || y2 == null) return;
   const xa = Math.max(xs, 0), xb = Math.min(xe, w), top = Math.min(y1, y2), ht = Math.max(Math.abs(y2 - y1), 1);
@@ -3334,7 +3393,8 @@ function drawIctOpens(c, g, w, h, tfs, tA, tB, lastT) {
       let k = i - 1; while (k >= 0 && B.t[k] > o - 5 * 86400 && (tod(B.t[k]) >= 57600 || tod(B.t[k]) < 34200)) k--;
       if (k < 0 || B.t[k] <= o - 5 * 86400) continue;
       const xe = Math.min(d + 57600, lastT); if ((X(c, xe) ?? -1) < 0) continue;
-      gapBox(c, g, w, o, {c: B.c[k], o: B.o[i], t0: B.t[k], t1: B.t[i], h0: B.h[k], l0: B.l[k], h1: B.h[i], l1: B.l[i]}, '#66bb6a', 'RTH gap', xe);
+      const end = Math.min(B.t[k] + tfs, Math.floor(B.t[k] / 86400) * 86400 + 57600);   // 16:00 of that session
+      const gp = gap1m(c, end, o); if (gp) gapBox(c, g, w, o, gp, '#66bb6a', 'RTH gap', xe);
     }
   }
   if (MK.mno && tfs < 86400) {                                 // New York midnight open, drawn across that day
@@ -3428,7 +3488,7 @@ $('#bMarkers').onclick = e => {
     <div class="mrow">${cb('ndog', 'NDOG – new day opening gap (17:00 close → 18:00 open; ETH charts only)', MK.ndog)} <select data-mkn="ndogN">${[1, 2, 3, 4, 5].map(n => `<option ${n === (MK.ndogN || 3) ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
     <div class="mrow">${cb('nwog', 'NWOG – new week opening gap (Fri close → Sun 18:00 open)', MK.nwog)} <select data-mkn="nwogN">${[1, 2, 3, 4, 5].map(n => `<option ${n === (MK.nwogN || 3) ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
     <div class="mrow">${cb('rthGap', 'RTH gap – prior 16:00 close → 09:30 open (shown for each session)', MK.rthGap)}</div>
-    <div class="mrow">Gap edges <select data-mkv="gapEdge"><option value="wick" ${MK.gapEdge !== 'co' ? 'selected' : ''}>wicks – closing candle's high → opening candle's low</option><option value="co" ${MK.gapEdge === 'co' ? 'selected' : ''}>close → open (classic ICT)</option></select></div>
+    <div class="mrow">Gap edges <select data-mkv="gapEdge"><option value="wick" ${MK.gapEdge !== 'co' ? 'selected' : ''}>full 1m candles – gap up: close candle low → open candle high (down: high → low)</option><option value="co" ${MK.gapEdge === 'co' ? 'selected' : ''}>close → open of the 1m candles (classic ICT)</option></select></div>
     <div class="mrow" style="color:var(--mut);font-size:11px">Gaps show the most recent ones (number on the right), boxed with their CE (midpoint), extended to the latest candle.</div>
     <div class="mh">Sessions (ET · charts 1H and below)</div>` +
     Object.entries(MK.sess).map(([k, s]) => `<div class="mrow"><b style="width:74px">${s.name}</b><input type="time" data-st="${k}.start" value="${s.start}">–<input type="time" data-st="${k}.end" value="${s.end}"></div>
