@@ -3323,7 +3323,7 @@ function drawIctOpens(c, g, w, h, tfs, tA, tB, lastT) {
     let ws = weekStart(now, 6 * 3600), n = 0;
     for (let k = 0; k < 12 && n < (MK.nwogN || 3); k++, ws -= WK) { const gp = gapAt(c, ws); if (!gp) continue; n++; gapBox(c, g, w, ws, gp, '#ab47bc', 'NWOG', lastT); }
   }
-  if (MK.ndog && tfs < 86400) {                                // 17:00 close → 18:00 ET open (Mon–Thu evenings), last N days, extended right
+  if (MK.ndog && tfs < 86400 && !(SESS === 'rth' && !LIVE)) {   // on RTH charts the 18:00 open isn't there, so NDOG would just repeat the RTH gap                                // 17:00 close → 18:00 ET open (Mon–Thu evenings), last N days, extended right
     let d = Math.floor((now + 6 * 3600) / 86400) * 86400 - 6 * 3600, n = 0;
     for (let k = 0; k < 15 && n < (MK.ndogN || 3); k++, d -= 86400) {
       if (d === weekStart(d, 6 * 3600)) continue;            // Sunday 18:00 is the week's open (NWOG), not an NDOG
@@ -3428,7 +3428,7 @@ $('#bMarkers').onclick = e => {
     <div class="mh">Weekly</div><div class="mrow">${cb('weekHL', 'Week high / low lines (+ previous week PWH / PWL extended)', MK.weekHL)}</div>
     <div class="mh">ICT opens &amp; gaps</div>
     <div class="mrow">${cb('mno', 'Midnight Open (MNO) – 00:00 ET', MK.mno)}</div>
-    <div class="mrow">${cb('ndog', 'NDOG – new day opening gap (17:00 close → 18:00 open)', MK.ndog)} <select data-mkn="ndogN">${[1, 2, 3, 4, 5].map(n => `<option ${n === (MK.ndogN || 3) ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
+    <div class="mrow">${cb('ndog', 'NDOG – new day opening gap (17:00 close → 18:00 open; ETH charts only)', MK.ndog)} <select data-mkn="ndogN">${[1, 2, 3, 4, 5].map(n => `<option ${n === (MK.ndogN || 3) ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
     <div class="mrow">${cb('nwog', 'NWOG – new week opening gap (Fri close → Sun 18:00 open)', MK.nwog)} <select data-mkn="nwogN">${[1, 2, 3, 4, 5].map(n => `<option ${n === (MK.nwogN || 3) ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
     <div class="mrow">${cb('rthGap', 'RTH gap – prior 16:00 close → 09:30 open (shown for each session)', MK.rthGap)}</div>
     <div class="mrow">Gap edges <select data-mkv="gapEdge"><option value="wick" ${MK.gapEdge !== 'co' ? 'selected' : ''}>candle wicks – prior candle's high/low → new candle's low/high</option><option value="co" ${MK.gapEdge === 'co' ? 'selected' : ''}>close → open (classic ICT)</option></select></div>
