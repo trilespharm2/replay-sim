@@ -1754,7 +1754,7 @@ def _dl_fetch(npx, instrument, d0, d1, side, tmpdir):
     out = os.path.join(tmpdir, side)
     os.makedirs(out, exist_ok=True)
     args = [npx, "-y", "dukascopy-node", "-i", instrument, "-from", d0, "-to", d1, "-t", "m1", "-p", side,
-            "-f", "csv", "-v", "-dir", out, "-fn", "chunk", "-r", "3", "-re"]
+            "-f", "csv", "-v", "-dir", out, "-fn", "chunk", "-r", "3", "-re", "-fr"]   # -fr: weekends/holidays come back empty – skip them instead of failing
     if os.name == "nt":
         args = ["cmd", "/c"] + args
     _dl_log("$ " + " ".join(args[2 if os.name == "nt" else 0:]))
