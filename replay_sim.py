@@ -2089,6 +2089,9 @@ class H(BaseHTTPRequestHandler):
                     if b.get("csv") and os.path.abspath(b["csv"]) != os.path.abspath(APP["csv"]):
                         dl_reload(b["csv"])                     # user picked another symbol / data file
                         d = APP["data"]
+                    if os.path.exists(SESSION_FILE):          # keep the previous session instead of overwriting it
+                        import shutil
+                        shutil.copy2(SESSION_FILE, SESSION_FILE.replace(".json", time.strftime("-%Y%m%d-%H%M%S.json")))
                     T = int(b["T"])
                     T = max(T, int(d.t[0]) + 60)
                     APP["eng"] = Engine(d, b.get("balance", 100000), b.get("spread", 0), b.get("commission", 0), b.get("pv", 1), T)
@@ -2842,6 +2845,7 @@ async function loadChart(c) {
     if (gen !== c.gen) return;
     if (tReq !== T) { c.loading = false; return loadChart(c); }   // replay moved while loading
     setBars(c, b); c.prevT = T;
+    cmpNote(c);
     const n = c.bars.t.length;                            // show the latest ~150 candles of the new timeframe
     if (n) resetChart(c);
     updatePriceLines();
@@ -3571,6 +3575,14 @@ function drawMarkers(c, g, w, h) {
       }
     }
   }
+}
+function cmpNote(c) {                                          // compare chart outside its file's dates -> say so instead of a blank chart
+  const e = c.cell.querySelector('.cnote'); if (!e || LIVE) return;
+  const x = c.sym && CMPL.compare.find(k => k.key === c.sym), day = t => fmtT(t).slice(0, 10);
+  if (!x) { e.textContent = ''; return; }
+  e.textContent = T < x.first ? `⚠ ${x.name} data starts ${day(x.first)} – replay is at ${day(T)}. Start a session in that range to compare.`
+    : (T - 86400 * 4 > x.last ? `⚠ ${x.name} data ends ${day(x.last)}.` : '');
+  if (!c.bars.t.length) c.cell.querySelector('.ohlc').textContent = '';
 }
 function symHeads() {                                          // symbol pickers in chart titles + order-panel label
   const many = CMPL.compare.length > 0;
