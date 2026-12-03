@@ -3305,10 +3305,7 @@ function gapAt(c, t) {                                         // close of the l
 function gapBox(c, g, w, t, gp, col, name, lastT) {
   const xs = X(c, gp.t0 ?? t), xe = X(c, lastT) ?? w; if (xs == null || xs > w || xe < 0) return;   // starts at the prior session's closing candle
   let e1 = gp.c, e2 = gp.o;
-  if (MK.gapEdge !== 'co' && gp.h0 != null) {                // wick edges: the empty space between the two candles
-    const up = gp.o >= gp.c; e1 = up ? gp.h0 : gp.l0; e2 = up ? gp.l1 : gp.h1;
-    if (up ? e2 <= e1 : e2 >= e1) return;                    // candles overlap – no empty gap on this timeframe
-  }
+  if (MK.gapEdge !== 'co' && gp.h0 != null) { e1 = gp.h0; e2 = gp.l1; }   // wick edges: closing candle's high → opening candle's low
   gp = Object.assign({}, gp, {c: e1, o: e2});
   const y1 = Y(c, gp.c), y2 = Y(c, gp.o); if (y1 == null || y2 == null) return;
   const xa = Math.max(xs, 0), xb = Math.min(xe, w), top = Math.min(y1, y2), ht = Math.max(Math.abs(y2 - y1), 1);
@@ -3431,7 +3428,7 @@ $('#bMarkers').onclick = e => {
     <div class="mrow">${cb('ndog', 'NDOG – new day opening gap (17:00 close → 18:00 open; ETH charts only)', MK.ndog)} <select data-mkn="ndogN">${[1, 2, 3, 4, 5].map(n => `<option ${n === (MK.ndogN || 3) ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
     <div class="mrow">${cb('nwog', 'NWOG – new week opening gap (Fri close → Sun 18:00 open)', MK.nwog)} <select data-mkn="nwogN">${[1, 2, 3, 4, 5].map(n => `<option ${n === (MK.nwogN || 3) ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
     <div class="mrow">${cb('rthGap', 'RTH gap – prior 16:00 close → 09:30 open (shown for each session)', MK.rthGap)}</div>
-    <div class="mrow">Gap edges <select data-mkv="gapEdge"><option value="wick" ${MK.gapEdge !== 'co' ? 'selected' : ''}>candle wicks – prior candle's high/low → new candle's low/high</option><option value="co" ${MK.gapEdge === 'co' ? 'selected' : ''}>close → open (classic ICT)</option></select></div>
+    <div class="mrow">Gap edges <select data-mkv="gapEdge"><option value="wick" ${MK.gapEdge !== 'co' ? 'selected' : ''}>wicks – closing candle's high → opening candle's low</option><option value="co" ${MK.gapEdge === 'co' ? 'selected' : ''}>close → open (classic ICT)</option></select></div>
     <div class="mrow" style="color:var(--mut);font-size:11px">Gaps show the most recent ones (number on the right), boxed with their CE (midpoint), extended to the latest candle.</div>
     <div class="mh">Sessions (ET · charts 1H and below)</div>` +
     Object.entries(MK.sess).map(([k, s]) => `<div class="mrow"><b style="width:74px">${s.name}</b><input type="time" data-st="${k}.start" value="${s.start}">–<input type="time" data-st="${k}.end" value="${s.end}"></div>
