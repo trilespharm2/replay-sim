@@ -435,10 +435,24 @@ class Engine:
                   mfe_r=round(p["mfe"] / rp, 2) if rp else None, mae_r=round(p["mae"] / rp, 2) if rp else None,
                   duration_min=int((t - p["entry_time"]) // 60), exit_reason=reason, partials=p["partials"],
                   tag=p["tag"], confluences="|".join(p["confluences"]), n_confluences=len(p["confluences"]), notes=p["notes"],
+                  grade=p.get("grade", ""), followed_plan=p.get("followed_plan", ""), emotion=p.get("emotion", ""),
                   balance_after=round(self.balance, 2))
         tr.update(p["context"])
         self.trades.append(tr)
         self.equity.append([int(t), round(self.balance, 2)])
+
+    def journal(self, tid, notes=None, grade=None, followed_plan=None, emotion=None):
+        """Journal entry for an open position or a closed trade: free-text notes, a grade, plan followed, emotion."""
+        with self.lock:
+            hit = [x for x in self.positions + self.trades + self.orders if x["id"] == tid]
+            if not hit:
+                raise ValueError(f"Trade #{tid} not found")
+            for x in hit:
+                for k, v in (("notes", notes), ("grade", grade), ("followed_plan", followed_plan), ("emotion", emotion)):
+                    if v is not None:
+                        x[k] = str(v)[:4000]
+            self.log("journal", f"#{tid} journal updated", self.T)
+            self.save()
 
     def modify(self, pid, sl=None, tp=None, price=None):
         with self.lock:
@@ -546,7 +560,8 @@ class Engine:
             unreal += u
             pos.append(dict(id=p["id"], side="long" if p["side"] == 1 else "short", units=p["units"], entry=p["entry"],
                             entry_time=p["entry_time"], sl=p["sl"], tp=p["tp"], upnl=round(u, 2),
-                            r=round(u / p["risk_usd"], 2) if p["risk_usd"] else None, tag=p["tag"]))
+                            r=round(u / p["risk_usd"], 2) if p["risk_usd"] else None, tag=p["tag"],
+                            notes=p.get("notes", ""), grade=p.get("grade", ""), followed_plan=p.get("followed_plan", ""), emotion=p.get("emotion", "")))
         closed = self.trades
         wins = sum(1 for x in closed if x["pnl"] > 0)
         return dict(T=self.T, head=self.head, live=self.T >= self.head, balance=round(self.balance, 2),
@@ -1239,7 +1254,8 @@ def compute_stats(trades, start_balance, equity_pts):
     df["confluence_count"] = df.n_confluences.clip(upper=5).astype(int).astype(str)
     feats = ["session", "silver_bullet", "weekday", "hour", "side", "type", "source", "tag", "confluence_count", "liquidity_swept",
              "sweep_before_entry", "po3_aligned", "vs_midnight_open", "pd_range_zone", "zone_aligned", "daily_aligned",
-             "prev_day_candle", "h1_trend", "h1_aligned", "rr_bucket", "stop_atr_bucket", "trade_of_day", "after", "exit_reason"]
+             "prev_day_candle", "h1_trend", "h1_aligned", "rr_bucket", "stop_atr_bucket", "trade_of_day", "after", "exit_reason",
+             "grade", "followed_plan", "emotion"]
     tables = {f: _grp(df, f) for f in feats if f in df and df[f].astype(str).replace({"": None, "nan": None}).notna().any()}
     conf = {}
     allc = sorted({c for s in df.confluences.fillna("") for c in s.split("|") if c})
@@ -2165,6 +2181,9 @@ class H(BaseHTTPRequestHandler):
             if u.path == "/api/order":
                 oid = e.place(b)
                 return self._send(200, dict(ok=True, id=oid, state=e.state()))
+            if u.path == "/api/journal":
+                e.journal(int(b["id"]), b.get("notes"), b.get("grade"), b.get("followed_plan"), b.get("emotion"))
+                return self._send(200, dict(ok=True, state=e.state()))
             if u.path == "/api/modify":
                 e.modify(int(b["id"]), b.get("sl"), b.get("tp"), b.get("price"))
                 return self._send(200, dict(ok=True, state=e.state()))
@@ -2645,6 +2664,18 @@ body.live .chead .sym{cursor:pointer;text-decoration:underline dotted}
   <div class="k" style="margin-top:6px">Checked by the app's server every 5–10 s while it is running (also with this page closed). Orders are day orders, so a rule that fires while the market is closed may be rejected or wait for the open.</div>
   <div class="k neg" id="rlMsg" style="min-height:16px;margin-top:6px"></div>
   <div class="row" style="margin-top:8px"><button id="rlDel" class="hidden">Delete rule</button><span style="flex:1"></span><button id="rlCancel">Cancel</button><button class="on" id="rlSave">Save rule</button></div>
+</div></div>
+<div id="jrModal" class="modal hidden"><div class="box" style="width:560px;max-width:96vw">
+  <h2 id="jrTitle">Trade journal</h2>
+  <div class="k" id="jrInfo" style="margin-bottom:8px"></div>
+  <textarea id="jrNotes" rows="8" style="width:100%;box-sizing:border-box;resize:vertical" placeholder="Why did you take it? What did you see (sweep, MSS, FVG…)? How did you manage it? What would you do differently?"></textarea>
+  <div class="row" style="margin-top:8px;flex-wrap:wrap;gap:8px">
+    <label style="width:auto">Grade</label><select id="jrGrade" style="width:auto"><option value="">—</option><option>A+</option><option>A</option><option>B</option><option>C</option><option>D</option></select>
+    <label style="width:auto">Followed my plan</label><select id="jrPlan" style="width:auto"><option value="">—</option><option>yes</option><option>partly</option><option>no</option></select>
+    <label style="width:auto">Emotion</label><select id="jrEmo" style="width:auto"><option value="">—</option><option>calm</option><option>confident</option><option>hesitant</option><option>fomo</option><option>revenge</option><option>fearful</option><option>greedy</option><option>tired</option></select>
+  </div>
+  <div class="k" style="margin-top:6px">Saved with the trade: shown in History, included in the trades CSV, and grade / plan / emotion get their own breakdowns in 🏁 Finalize.</div>
+  <div class="row" style="margin-top:10px"><span style="flex:1"></span><button id="jrCancel">Cancel</button><button class="on" id="jrSave">Save</button></div>
 </div></div>
 <div id="lvKeyModal" class="modal hidden"><div class="box">
   <h2>Connect Tradier sandbox</h2>
@@ -3704,14 +3735,38 @@ function renderState() {
   renderTab(); updatePriceLines(); updateTicketInfo();
   $('#bPlay').textContent = playing ? '⏸' : '▶';
 }
+const esc = x => String(x ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+function jrBtn(t) {                                             // 📝 button + short preview of the journal entry
+  const has = t.notes || t.grade || t.followed_plan || t.emotion;
+  const tags = [t.grade && `<b>${esc(t.grade)}</b>`, t.followed_plan && `plan: ${esc(t.followed_plan)}`, t.emotion && esc(t.emotion)].filter(Boolean).join(' · ');
+  return `<button data-jr="${t.id}" title="${has ? esc(t.notes).slice(0, 300) : 'Add a journal note'}">📝${has ? '' : ' add'}</button>` +
+    (has ? ` <span class="k" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:inline-block;max-width:200px;vertical-align:middle">${tags}${tags && t.notes ? ' · ' : ''}${esc(t.notes).slice(0, 60)}</span>` : '');
+}
+let JR = null;
+function jrOpen(id) {
+  const t = S.positions.find(x => x.id === id) || S.trades.find(x => x.id === id); if (!t) return;
+  JR = id;
+  $('#jrTitle').textContent = `Trade #${id} journal`;
+  $('#jrInfo').innerHTML = t.exit_time ? `${t.side} ${t.units} @ ${fp(t.entry)} (${fmtT(t.entry_time)}) → ${fp(t.exit)} (${fmtT(t.exit_time)}) · ${t.exit_reason} · <b class="${t.pnl >= 0 ? 'pos' : 'neg'}">${money(t.pnl)}</b>${t.r != null ? ` · ${t.r}R` : ''}${t.tag ? ` · ${esc(t.tag)}` : ''}`
+    : `Open ${t.side} ${t.units} @ ${fp(t.entry)} (${fmtT(t.entry_time)}) · P&L <b class="${t.upnl >= 0 ? 'pos' : 'neg'}">${money(t.upnl)}</b>${t.tag ? ` · ${esc(t.tag)}` : ''}`;
+  $('#jrNotes').value = t.notes || ''; $('#jrGrade').value = t.grade || ''; $('#jrPlan').value = t.followed_plan || ''; $('#jrEmo').value = t.emotion || '';
+  $('#jrModal').classList.remove('hidden'); $('#jrNotes').focus();
+}
+$('#jrCancel').onclick = () => $('#jrModal').classList.add('hidden');
+$('#jrSave').onclick = async () => {
+  try {
+    const r = await api('/api/journal', {id: JR, notes: $('#jrNotes').value, grade: $('#jrGrade').value, followed_plan: $('#jrPlan').value, emotion: $('#jrEmo').value});
+    S = r.state; renderState(); $('#jrModal').classList.add('hidden'); toast('Journal saved');
+  } catch (e) { toast(e.message, 4000); }
+};
 function renderTab() {
   const b = $('#tabbody'); const cls = v => v > 0 ? 'pos' : v < 0 ? 'neg' : '';
   if (tab === 'pos') {
     if (!S.positions.length) { b.innerHTML = '<div style="padding:10px;color:var(--mut)">No open positions. Drag SL/TP lines on the chart to modify.</div>'; return; }
-    b.innerHTML = `<table><tr><th>#</th><th>Side</th><th>Units</th><th>Entry</th><th>Opened</th><th>SL</th><th>TP</th><th>P&L</th><th>R</th><th>Tag</th><th></th><th>Chart</th></tr>${S.positions.map(p =>
+    b.innerHTML = `<table><tr><th>#</th><th>Side</th><th>Units</th><th>Entry</th><th>Opened</th><th>SL</th><th>TP</th><th>P&L</th><th>R</th><th>Tag</th><th>Journal</th><th></th><th>Chart</th></tr>${S.positions.map(p =>
       `<tr><td>${p.id}</td><td class="${p.side === 'long' ? 'pos' : 'neg'}">${p.side}</td><td>${p.units}</td><td>${fp(p.entry)}</td><td>${fmtT(p.entry_time)}</td>
       <td><input data-m="sl" data-id="${p.id}" type="number" step="0.25" value="${p.sl ?? ''}" style="width:86px"></td><td><input data-m="tp" data-id="${p.id}" type="number" step="0.25" value="${p.tp ?? ''}" style="width:86px"></td>
-      <td class="${cls(p.upnl)}">${money(p.upnl)}</td><td class="${cls(p.r)}">${p.r ?? '—'}</td><td>${p.tag || ''}</td>
+      <td class="${cls(p.upnl)}">${money(p.upnl)}</td><td class="${cls(p.r)}">${p.r ?? '—'}</td><td>${p.tag || ''}</td><td>${jrBtn(p)}</td>
       <td><button data-be="${p.id}">BE</button> <button data-half="${p.id}">½</button> <button data-close="${p.id}">Close</button></td><td><button class="eye" data-eye="${p.id}" title="Show / hide on chart">${isHidden(p.id) ? '🙈' : '👁'}</button></td></tr>`).join('')}</table>
       <div style="padding:6px"><button id="closeAll">Close all</button></div>`;
   } else if (tab === 'ord') {
@@ -3720,14 +3775,15 @@ function renderTab() {
       `<tr><td>${o.id}</td><td>${o.side}</td><td>${o.type}</td><td>${fp(o.price)}</td><td>${o.units}</td><td>${fp(o.sl)}</td><td>${fp(o.tp)}</td><td>${o.tag || ''}</td><td><button data-cancel="${o.id}">Cancel</button></td><td><button class="eye" data-eye="${o.id}" title="Show / hide on chart">${isHidden(o.id) ? '🙈' : '👁'}</button></td></tr>`).join('')}</table>`;
   } else if (tab === 'hist') {
     const tr = S.trades.slice().reverse();
-    b.innerHTML = !tr.length ? '<div style="padding:10px;color:var(--mut)">No closed trades yet.</div>' : `<table><tr><th>#</th><th>Side</th><th>Entry time</th><th>Entry</th><th>Exit time</th><th>Exit</th><th>Reason</th><th>P&L</th><th>R</th><th>MFE R</th><th>MAE R</th><th>Session</th><th>Tag</th><th>Chart</th></tr>${tr.map(t =>
-      `<tr><td>${t.id}</td><td>${t.side}</td><td>${fmtT(t.entry_time)}</td><td>${fp(t.entry)}</td><td>${fmtT(t.exit_time)}</td><td>${fp(t.exit)}</td><td>${t.exit_reason}</td><td class="${cls(t.pnl)}">${money(t.pnl)}</td><td class="${cls(t.r)}">${t.r ?? '—'}</td><td>${t.mfe_r ?? '—'}</td><td>${t.mae_r ?? '—'}</td><td>${t.session}</td><td>${t.tag || ''}</td><td><button class="eye" data-eye="${t.id}" title="Show / hide on chart">${isHidden(t.id) ? '🙈' : '👁'}</button></td></tr>`).join('')}</table>`;
+    b.innerHTML = !tr.length ? '<div style="padding:10px;color:var(--mut)">No closed trades yet.</div>' : `<table><tr><th>#</th><th>Side</th><th>Entry time</th><th>Entry</th><th>Exit time</th><th>Exit</th><th>Reason</th><th>P&L</th><th>R</th><th>MFE R</th><th>MAE R</th><th>Session</th><th>Tag</th><th>Journal</th><th>Chart</th></tr>${tr.map(t =>
+      `<tr><td>${t.id}</td><td>${t.side}</td><td>${fmtT(t.entry_time)}</td><td>${fp(t.entry)}</td><td>${fmtT(t.exit_time)}</td><td>${fp(t.exit)}</td><td>${t.exit_reason}</td><td class="${cls(t.pnl)}">${money(t.pnl)}</td><td class="${cls(t.r)}">${t.r ?? '—'}</td><td>${t.mfe_r ?? '—'}</td><td>${t.mae_r ?? '—'}</td><td>${t.session}</td><td>${t.tag || ''}</td><td style="text-align:left;max-width:260px">${jrBtn(t)}</td><td><button class="eye" data-eye="${t.id}" title="Show / hide on chart">${isHidden(t.id) ? '🙈' : '👁'}</button></td></tr>`).join('')}</table>`;
   } else {
     b.innerHTML = `<table><tr><th>Time</th><th>Event</th><th>Detail</th></tr>${S.events.slice().reverse().map(e => `<tr><td>${fmtT(e.t)}</td><td>${e.kind}</td><td style="text-align:left">${e.text}</td></tr>`).join('')}</table>`;
   }
 }
 $('#tabbody').addEventListener('click', async e => {
   const t = e.target; let r;
+  if (t.dataset.jr) return jrOpen(+t.dataset.jr);
   if (t.dataset.close) r = await api('/api/close', {id: +t.dataset.close});
   if (t.dataset.half) r = await api('/api/close', {id: +t.dataset.half, frac: 0.5});
   if (t.dataset.be) r = await api('/api/be', {id: +t.dataset.be});

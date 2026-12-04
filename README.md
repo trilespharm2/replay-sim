@@ -63,6 +63,7 @@ The chart library loads from the internet (unpkg). If you need to run offline, d
   - Drag SL, TP or a pending order's price line on the chart to change it.
   - Positions table actions: BE (stop to breakeven), ½ (close half), Close, and edit SL/TP.
 - **Account**: balance, equity, open P&L, realized P&L, win rate. Tabs for Positions, Orders, History and Log.
+- **Trade journal (📝)**: every open position and closed trade has a 📝 button in the Positions and History tabs. Write notes and set a grade (A+–D), whether you followed your plan, and your emotion. You can edit it any time, even after the trade closes. The journal is saved with the session, included in the trades CSV, and 🏁 Finalize breaks results down by grade, plan and emotion.
 - **🏁 Finalize**:
   - Summary stats: win rate, profit factor, expectancy, drawdown, streaks, Sharpe ratio.
   - Equity curve and R-multiple distribution.
