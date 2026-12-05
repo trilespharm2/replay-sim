@@ -3745,6 +3745,7 @@ function jrBtn(t) {                                             // 📝 button +
 let JR = null;
 function jrOpen(id) {
   const t = S.positions.find(x => x.id === id) || S.trades.find(x => x.id === id); if (!t) return;
+  if (playing) $('#bPlay').click();                                // pause while you write
   JR = id;
   $('#jrTitle').textContent = `Trade #${id} journal`;
   $('#jrInfo').innerHTML = t.exit_time ? `${t.side} ${t.units} @ ${fp(t.entry)} (${fmtT(t.entry_time)}) → ${fp(t.exit)} (${fmtT(t.exit_time)}) · ${t.exit_reason} · <b class="${t.pnl >= 0 ? 'pos' : 'neg'}">${money(t.pnl)}</b>${t.r != null ? ` · ${t.r}R` : ''}${t.tag ? ` · ${esc(t.tag)}` : ''}`
@@ -3916,7 +3917,8 @@ document.addEventListener('keydown', e => {
   if (e.altKey && (e.key === 'r' || e.key === 'R')) { e.preventDefault(); charts.forEach(resetChart); }
 }, true);
 document.addEventListener('keydown', e => {
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  const tg = e.target, tn = tg.tagName;                          // typing anywhere (notes, journal, fields) never drives the replay
+  if (tn === 'INPUT' || tn === 'SELECT' || tn === 'TEXTAREA' || tg.isContentEditable || $$('.modal:not(.hidden)').length) return;
   const k = e.key;
   if (LIVE && (k === 'ArrowRight' || k === 'ArrowLeft' || k === ' ')) return;     // no replay stepping on live charts
   if (k === 'ArrowRight') { e.preventDefault(); $('#bFwd').click(); }
