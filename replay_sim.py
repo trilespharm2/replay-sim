@@ -476,6 +476,20 @@ class Engine:
                     return
             raise ValueError("Not found")
 
+    def jump(self, newT):
+        """Random-date jump: close what's open at the current price, cancel orders, and continue trading from newT."""
+        with self.lock:
+            self.T = self.head = max(self.T, self.head)
+            for p in list(self.positions):
+                px = self.bid() + (self.spread if p["side"] == -1 else 0)
+                self._exit(p, p["units"], px, self.head, "Random jump")
+            if self.orders:
+                self.orders = []
+                self.log("cancel", "all orders cancelled (random jump)")
+            self.T = self.head = int(newT)
+            self.log("jump", f"Jumped to {pd.Timestamp(int(newT), unit='s'):%a %Y-%m-%d %H:%M} ET", newT)
+            self.save()
+
     def close(self, pid, frac=1.0):
         with self.lock:
             if self.T < self.head:
@@ -2178,6 +2192,30 @@ class H(BaseHTTPRequestHandler):
                     e._saved_at = time.time()
                     e.save()
                 return self._send(200, out)
+            if u.path == "/api/random":
+                # random trading day inside the data (and inside every loaded compare symbol), at the chosen ET time of day
+                lo, hi = int(d.t[0]) + 15 * 86400, int(d.t[-1]) - 3 * 86400          # room for chart history and for trading forward
+                for v in CMP.values():
+                    lo, hi = max(lo, int(v["data"].t[0]) + 15 * 86400), min(hi, int(v["data"].t[-1]) - 3 * 86400)
+                if b.get("from"):
+                    lo = max(lo, int(pd.Timestamp(b["from"]).value // 10**9))
+                if b.get("to"):
+                    hi = min(hi, int(pd.Timestamp(b["to"]).value // 10**9) + 86400)
+                if hi <= lo:
+                    raise ValueError("Not enough data in that range (the symbols' dates must overlap).")
+                i0, i1 = np.searchsorted(d.t, lo), np.searchsorted(d.t, hi)
+                days = np.unique(d.t[i0:i1] // 86400)
+                days = days[pd.to_datetime(days * 86400, unit="s").dayofweek < 5]       # Mon–Fri sessions
+                tod = int(b.get("tod", e.T % 86400)) % 86400
+                rng = np.random.default_rng()
+                for _ in range(50):
+                    k = int(rng.choice(days)); target = k * 86400 + tod
+                    j = int(np.searchsorted(d.t, target))
+                    if j < d.n and d.t[j] - target < 6 * 3600:                         # data near that time (skip holidays)
+                        break
+                newT = max(target, int(d.t[j]))                                       # the candle at that time hasn't printed yet
+                e.jump(newT)
+                return self._send(200, dict(state=e.state(), T=newT))
             if u.path == "/api/order":
                 oid = e.place(b)
                 return self._send(200, dict(ok=True, id=oid, state=e.state()))
@@ -2461,6 +2499,7 @@ body.live .chead .sym{cursor:pointer;text-decoration:underline dotted}
   <button id="bLive" title="Return to latest replay time">⏭ Live</button>
   <span class="sep"></span>
   <button id="bGoto">Go to ▾</button>
+  <button id="bRand" title="Jump to a random trading day – backtest across different market conditions">🎲 Random</button>
   <span class="sep"></span>
   <button id="bSess" title="Session: ETH = extended (all hours), RTH = regular 09:30–16:00 ET">ETH</button>
   <select id="layout" title="Layout"><option value="1">▣ 1 chart</option><option value="2h">◫ 2 side</option><option value="2v">⊟ 2 stacked</option><option value="3">◧ 1+2</option><option value="4">⊞ 4 grid</option></select>
@@ -2469,6 +2508,7 @@ body.live .chead .sym{cursor:pointer;text-decoration:underline dotted}
   <button id="bMarkers">Markers ▾</button>
   <button id="bCmp" title="Load other symbols to compare with (e.g. ES vs NQ for SMT)">⇄ Compare</button>
   <button id="bTheme" title="Light / dark mode">☀</button>
+  <button id="bMag" title="HTF candle magnifier – big higher-timeframe candles on the right of the chart">🔍 HTF</button>
   <button id="bSettings">⚙ Chart</button>
   <span class="sep"></span>
   <button id="bData" title="Download new 1-minute data from Dukascopy and save it to CSV">📥 Data</button>
@@ -3110,9 +3150,99 @@ function drawAll() {
     drawMarkers(c, g, w, h);
     drawTrades(c, g, w);
     for (const d of drawings.concat(pending ? [pending] : [])) { if (LIVE ? (d.sym && d.sym !== c.sym) : ((d.sym || null) !== (c.sym || null))) continue; drawOne(c, g, d, w, h, d === selected); }
+    if (MAG.n > 0 && (MAG.where === 'all' || c.i === activeIdx || charts.length === 1)) drawMag(c, g, w, h);
     g.restore();
   }
   requestAnimationFrame(drawAll);
+}
+// ---- 🎲 random date (replay): random trading day at a chosen time of day; open trades are closed first
+const RND = Object.assign({tod: 'keep', from: '', to: ''}, ls('rnd') || {});
+$('#bRand').onclick = e => {
+  closeMenus(); const m = document.createElement('div'); m.className = 'menu'; const r = e.target.getBoundingClientRect(); m.style.left = r.left + 'px'; m.style.top = r.bottom + 4 + 'px';
+  const hm = s => `${String(Math.floor(s / 3600)).padStart(2, '0')}:${String(Math.floor(s % 3600 / 60)).padStart(2, '0')}`;
+  const opts = [['keep', `keep current time (${hm(T % 86400)})`], [18 * 3600, '18:00 – new trading day'], [20 * 3600, '20:00 – Asia open'], [0, '00:00 – midnight'], [2 * 3600, '02:00 – London killzone'],
+    [7 * 3600, '07:00 – NY killzone'], [8.5 * 3600, '08:30 – data'], [9.5 * 3600, '09:30 – NY open'], [10 * 3600, '10:00 – Silver Bullet'], [13.5 * 3600, '13:30 – PM session']];
+  m.innerHTML = `<div class="mh">Random date</div>
+    <div class="mrow">Start at <select id="rndTod">${opts.map(([v, l]) => `<option value="${v}" ${String(v) === String(RND.tod) ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+    <div class="mrow">Between <input id="rndFrom" type="date" value="${RND.from}" style="width:auto"> and <input id="rndTo" type="date" value="${RND.to}" style="width:auto"> <span class="k">(blank = all data)</span></div>
+    <div class="mrow" style="color:var(--mut);font-size:11px;max-width:420px">Picks a random weekday in your data (and in any ⇄ Compare symbols). Trading continues from there in this session, so your stats mix many different markets. Open positions are closed at market and pending orders cancelled first.</div>
+    <div class="mrow"><button class="on" id="rndGo">🎲 Jump to a random date</button></div>`;
+  document.body.appendChild(m); clampMenu(m);
+  $('#rndGo').onclick = async () => {
+    RND.tod = $('#rndTod').value; RND.from = $('#rndFrom').value; RND.to = $('#rndTo').value; ls('rnd', RND);
+    const nP = S.positions.length, nO = S.orders.length;
+    if ((nP || nO) && !confirm(`Jumping closes ${nP} open position(s) at the current price and cancels ${nO} pending order(s). Continue?`)) return;
+    if (playing) $('#bPlay').click();
+    closeMenus();
+    try {
+      const r = await api('/api/random', {tod: RND.tod === 'keep' ? T % 86400 : +RND.tod, from: RND.from, to: RND.to});
+      S = r.state; T = S.T;
+      for (const c of charts) { c.prevT = 0; c.noMore = false; c.ref = null; await loadChart(c); resetChart(c); }
+      renderState(); toast(`🎲 ${DOW[new Date(T * 1000).getUTCDay()]} ${fmtT(T)} ET`, 3500);
+    } catch (err) { toast(err.message, 5000); }
+  };
+};
+
+// ---- 🔍 HTF candle magnifier: the last 1–6 higher-timeframe candles drawn large on the right of the chart, updating with it
+const MAG = Object.assign({n: 0, tf: '1H', where: 'active'}, ls('mag') || {});
+$('#bMag').onclick = e => {
+  closeMenus(); const m = document.createElement('div'); m.className = 'menu'; const r = e.target.getBoundingClientRect(); m.style.left = Math.max(8, r.right - 300) + 'px'; m.style.top = r.bottom + 4 + 'px';
+  const tfs = LIVE ? ['15m', '30m', '1H', '2H', '4H', 'D', 'W'] : ['10m', '15m', '30m', '1H', '2H', '4H', 'D'];
+  m.innerHTML = `<div class="mh">HTF candle magnifier</div>
+    <div class="mrow">Candles <select id="magN"><option value="0">off</option>${[1, 2, 3, 4, 5, 6].map(n => `<option ${n === MAG.n ? 'selected' : ''}>${n}</option>`).join('')}</select>
+      &nbsp;Timeframe <select id="magTf">${tfs.map(t => `<option ${t === MAG.tf ? 'selected' : ''}>${t}</option>`).join('')}</select></div>
+    <div class="mrow">Show on <select id="magWhere"><option value="active" ${MAG.where !== 'all' ? 'selected' : ''}>the active chart</option><option value="all" ${MAG.where === 'all' ? 'selected' : ''}>every chart</option></select></div>
+    <div class="mrow" style="color:var(--mut);font-size:11px;max-width:300px">The last candle is the one still forming; it grows as the chart plays. Gaps between candles (FVGs) are shaded.</div>`;
+  document.body.appendChild(m); clampMenu(m);
+  const upd = () => { MAG.n = +$('#magN').value; MAG.tf = $('#magTf').value; MAG.where = $('#magWhere').value; ls('mag', MAG); charts.forEach(c => c.mag = null); };
+  ['#magN', '#magTf', '#magWhere'].forEach(id => $(id).onchange = upd);
+};
+function magData(c) {
+  const key = LIVE ? `L|${c.sym}|${MAG.tf}|${Math.floor(Date.now() / 15000)}` : `R|${c.sym || ''}|${MAG.tf}|${T}|${SESS}`;
+  const M = c.mag;
+  if (M && M.key === key) return M.b;
+  if (!c.magPending) {
+    c.magPending = true;
+    const url = LIVE ? `/api/tr/bars?symbol=${encodeURIComponent(c.sym)}&tf=${MAG.tf}` : `/api/bars?tf=${MAG.tf}&T=${T}&n=12&sess=${SESS}&sym=${encodeURIComponent(c.sym || '')}`;
+    api(url).then(b => { c.mag = {key, b}; }).catch(() => {}).finally(() => { c.magPending = false; });
+  }
+  return M && M.key.split('|').slice(0, 3).join('|') === key.split('|').slice(0, 3).join('|') ? M.b : null;   // previous step while the new one loads
+}
+function drawMag(c, g, w, h) {
+  const B = magData(c); if (!B || !B.t || !B.t.length) return;
+  const n = Math.min(MAG.n, B.t.length), i0 = B.t.length - n;
+  const pw = Math.min(70 + n * 46, w * 0.42), ph = Math.min(h * 0.62, 360), x0 = w - pw - 8, y0 = 34;
+  let hi = -Infinity, lo = Infinity; for (let i = i0; i < B.t.length; i++) { hi = Math.max(hi, B.h[i]); lo = Math.min(lo, B.l[i]); }
+  if (!(hi > lo)) hi = lo + 1;
+  const top = y0 + 22, bot = y0 + ph - 26, py = p => top + (hi - p) / (hi - lo) * (bot - top);
+  const light = THEME === 'light', ink = light ? '#131722' : '#d1d4dc';
+  g.save();
+  g.fillStyle = light ? 'rgba(255,255,255,0.92)' : 'rgba(19,23,34,0.9)'; g.strokeStyle = light ? '#c9ccd4' : '#363a45'; g.lineWidth = 1;
+  g.fillRect(x0, y0, pw, ph); g.strokeRect(x0 + 0.5, y0 + 0.5, pw - 1, ph - 1);
+  g.font = 'bold 12px sans-serif'; g.fillStyle = ink; g.textAlign = 'left';
+  g.fillText(`🔍 ${MAG.tf} · last ${n}`, x0 + 8, y0 + 15);
+  g.font = '10px sans-serif'; g.fillStyle = light ? '#787b86' : '#8c8f99'; g.textAlign = 'right';
+  g.fillText(fp(hi), x0 + pw - 6, top + 3); g.fillText(fp(lo), x0 + pw - 6, bot + 3);
+  const slot = (pw - 62) / n, bw = Math.max(6, Math.min(34, slot * 0.55)), cx = k => x0 + 10 + slot * (k + 0.5);
+  for (let i = i0 + 2; i < B.t.length; i++) {                     // FVGs among the shown candles (gap between candle 1 and 3)
+    const up = B.l[i] > B.h[i - 2], dn = B.h[i] < B.l[i - 2]; if (!up && !dn) continue;
+    const a = up ? B.h[i - 2] : B.l[i], b = up ? B.l[i] : B.h[i - 2], k = i - i0;
+    g.fillStyle = up ? 'rgba(38,166,154,0.22)' : 'rgba(239,83,80,0.22)';
+    g.fillRect(cx(k - 2) - bw / 2, py(b), (cx(k) + bw / 2) - (cx(k - 2) - bw / 2), py(a) - py(b));
+  }
+  for (let i = i0; i < B.t.length; i++) {
+    const k = i - i0, x = cx(k), up = B.c[i] >= B.o[i], col = up ? '#26a69a' : '#ef5350', forming = i === B.t.length - 1;
+    g.strokeStyle = col; g.lineWidth = 2; g.beginPath(); g.moveTo(x, py(B.h[i])); g.lineTo(x, py(B.l[i])); g.stroke();
+    const yt = py(Math.max(B.o[i], B.c[i])), yb = py(Math.min(B.o[i], B.c[i]));
+    g.fillStyle = col; g.globalAlpha = forming ? 0.55 : 1; g.fillRect(x - bw / 2, yt, bw, Math.max(2, yb - yt)); g.globalAlpha = 1;
+    if (forming) { g.setLineDash([3, 2]); g.strokeRect(x - bw / 2, yt, bw, Math.max(2, yb - yt)); g.setLineDash([]); }
+    g.font = '10px sans-serif'; g.fillStyle = light ? '#787b86' : '#8c8f99'; g.textAlign = 'center';
+    const ts = fmtT(B.t[i]); g.fillText(MAG.tf === 'D' || MAG.tf === 'W' ? DOW[new Date(B.t[i] * 1000).getUTCDay()] + ' ' + ts.slice(5, 10) : ts.slice(11, 16), x, bot + 16);
+  }
+  const last = B.c[B.t.length - 1], yl = py(last);                 // current price
+  g.strokeStyle = ink; g.globalAlpha = 0.5; g.setLineDash([2, 3]); g.beginPath(); g.moveTo(x0 + 6, yl); g.lineTo(x0 + pw - 50, yl); g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
+  g.textAlign = 'right'; g.font = 'bold 10px sans-serif'; g.fillStyle = ink; g.fillText(fp(last), x0 + pw - 6, yl + 3);
+  g.restore(); g.textAlign = 'left';
 }
 function label(g, x, y, txt, color, bg) {
   g.font = '11px sans-serif'; const tw = g.measureText(txt).width;
@@ -3352,7 +3482,7 @@ function clampMenu(m) {
   const top = Math.max(4, Math.min(r.top, innerHeight - 60)); m.style.top = top + 'px'; m.style.maxHeight = (innerHeight - top - 8) + 'px';
 }
 function closeMenus() { $$('.menu').forEach(m => m.remove()); }
-document.addEventListener('mousedown', e => { if (!e.target.closest('.menu') && !e.target.closest('#bGoto') && !e.target.closest('#bInd') && !e.target.closest('#bMarkers') && !e.target.closest('#bCmp') && !e.target.closest('#tools [data-tool=ict]')) closeMenus(); });
+document.addEventListener('mousedown', e => { if (!e.target.closest('.menu') && !e.target.closest('#bGoto') && !e.target.closest('#bInd') && !e.target.closest('#bMarkers') && !e.target.closest('#bCmp') && !e.target.closest('#bRand') && !e.target.closest('#bMag') && !e.target.closest('#tools [data-tool=ict]')) closeMenus(); });
 
 // overlay extras
 function drawTrades(c, g, w) {
@@ -4132,7 +4262,7 @@ $('#insTf').addEventListener('change', () => { if ($('#fsTf').value !== 'Any') $
 
 // ---------------------------------------------------------------- 📡 Live trading (Tradier sandbox) – OptionAlpha-style New Position
 // Tradier mode lives on the main screen: its bar joins the top bar, account + order panels sit around the shared charts
-['clock', 'live', 'bBack', 'bPlay', 'bFwd', 'stepTf', 'speed', 'bLive', 'bGoto', 'bSess', 'bData', 'bLiveTr', 'bInsight', 'bFinal', 'bCmp'].forEach(id => $('#' + id)?.classList.add('replayOnly'));
+['clock', 'live', 'bBack', 'bPlay', 'bFwd', 'stepTf', 'speed', 'bLive', 'bGoto', 'bSess', 'bData', 'bLiveTr', 'bInsight', 'bFinal', 'bCmp', 'bRand'].forEach(id => $('#' + id)?.classList.add('replayOnly'));
 (() => {
   const top = $('#top'), lt = $('.lvTop'), acct = $('.lvAcct'), side = $('.lvSide.oa'), back = $('#lvBack');
   [lt, acct, side, back].forEach(e => e.classList.add('liveOnly'));

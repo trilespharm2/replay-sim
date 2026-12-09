@@ -34,6 +34,7 @@ The chart library loads from the internet (unpkg). If you need to run offline, d
   - "Step" sets the candle size for each step.
   - **Go to** jumps to the next Asian open (20:00), London open (03:00), London killzone (02:00), NY killzone (07:00), NY open (09:30), Silver Bullet (03:00 / 10:00 / 14:00), PM session (13:30), midnight or next trading day. You can also enter any date and time.
   - Going back is view-only. Press ⏭ Live to trade again.
+  - **🎲 Random** jumps to a random weekday in your data (and in any ⇄ Compare symbols) at the time of day you choose (keep current, 18:00, 20:00, 02:00, 07:00, 08:30, 09:30, 10:00, 13:30), optionally between two dates. Trading continues from there in the same session, so your stats cover many different market conditions instead of one stretch. Open positions are closed at market (exit reason "Random jump") and pending orders cancelled first, after you confirm.
 - **Drawing tools** (left bar):
 
   | Tool | Shortcut |
@@ -174,6 +175,9 @@ Use the ƒ tool (or press F) and drag from one swing to the other. The default l
 - **Lines:** BOS, iBOS (dashed), MSS, CHoCH, BSL/SSL, EQH/EQL and Sweep. Each is a horizontal line from the first click to where you release, labelled on the line.
 - **Boxes:** bullish/bearish FVG and inverse FVG (with a CE midline), order blocks, breakers, mitigation blocks (with a 50% line), and volume imbalance.
 - Select a drawing to change its type or label, or to extend it right.
+
+## 🔍 HTF candle magnifier (replay and Tradier)
+Click **🔍 HTF**, choose how many candles (1–6) and a timeframe above 5m (10m, 15m, 30m, 1H, 2H, 4H, D; on Tradier also W). The last candles of that timeframe are drawn large in a panel on the right of the active chart (or every chart), with their time labels, high/low and the current price. The last candle is the one still forming (dashed outline), and it grows as the chart plays or refreshes. FVGs between the shown candles are shaded. Set Candles to *off* to hide it.
 
 ## RTH / ETH
 - The **ETH/RTH** button in the top bar, also under ⚙ Chart → Trading hours, switches between extended hours and regular 09:30–16:00 ET candles. RTH hourly candles start at 09:30, and stepping skips the overnight session.
