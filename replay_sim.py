@@ -1942,6 +1942,47 @@ def dl_reload(path):
     return dict(ok=True, bars=d.n, first=int(d.t[0]), last=int(d.t[-1]), csv=os.path.basename(path))
 
 
+# ============================================================ distance from an indicator (Go to → distance, and the dist* indicators)
+def ind_values(kind, n, t, h, l, c):
+    """EMA / SMA of the close, or VWAP (typical price weighted by the bar's range; n = 0 → daily VWAP from 18:00 ET, n > 0 → rolling n bars)."""
+    n = int(n or 0)
+    if kind == "ema":
+        return pd.Series(c).ewm(span=max(n, 1), adjust=False).mean().values
+    if kind == "sma":
+        return pd.Series(c).rolling(max(n, 1)).mean().values
+    tp, w = (h + l + c) / 3, np.maximum(h - l, 1e-9)
+    if n > 0:
+        return pd.Series(tp * w).rolling(n).sum().values / pd.Series(w).rolling(n).sum().values
+    day = (t + 6 * 3600) // 86400
+    df = pd.DataFrame(dict(day=day, pv=tp * w, w=w))
+    return (df.groupby("day")["pv"].cumsum() / df.groupby("day")["w"].cumsum()).values
+
+
+def find_dist(d, T, tf, kind, n, pct, cross=True, sess="eth"):
+    """First bar of timeframe tf that closes after T with close/indicator - 1 at or beyond pct (a fraction; negative = below).
+    Returns the replay time right after that bar closed."""
+    if tf not in TFS:
+        raise ValueError("Unknown timeframe " + tf)
+    if sess == "rth":
+        R = d.rth(); A = R["tf"][tf]; t1 = R["t"]
+    else:
+        A = d.tf[tf]; t1 = d.t
+    t, h, l, c = A["t"], A["h"], A["l"], A["c"]
+    ind = ind_values(kind, n, t, h, l, c)
+    dist = c / ind - 1
+    close_t = t1[A["ends"] - 1] + 60                         # the bar is complete one minute after its last 1m candle opened
+    ok = (dist >= pct) if pct >= 0 else (dist <= pct)
+    ok &= np.isfinite(dist)
+    if cross:
+        ok &= ~np.r_[False, ok[:-1]]                         # a new crossing, not a bar that was already beyond the level
+    start = int(np.searchsorted(close_t, T, "right"))
+    hit = np.flatnonzero(ok[start:])
+    if not len(hit):
+        raise ValueError(f"No {tf} bar after {pd.Timestamp(int(T), unit='s'):%Y-%m-%d %H:%M} reaches {pct * 100:+.2f}% from {kind.upper()} before the data ends.")
+    i = start + int(hit[0])
+    return dict(T=int(close_t[i]), bar=int(t[i]), close=float(c[i]), ind=float(ind[i]), dist=float(dist[i]))
+
+
 # ============================================================ compare symbols (view-only data on the same replay clock, e.g. for SMT)
 CMP = {}                                    # key (file name without .csv) -> dict(data, csv, name)
 NICE = {"usa500idxusd": "US500", "usatechidxusd": "NAS100", "usa30idxusd": "US30", "ussc2000idxusd": "US2000", "deuidxeur": "DAX",
@@ -2192,6 +2233,9 @@ class H(BaseHTTPRequestHandler):
                     e._saved_at = time.time()
                     e.save()
                 return self._send(200, out)
+            if u.path == "/api/find_dist":
+                return self._send(200, find_dist(data_for(b.get("sym")), e.T, b["tf"], b["kind"], b.get("n") or 0, float(b["pct"]) / 100,
+                                                 bool(b.get("cross", True)), b.get("sess", "eth")))
             if u.path == "/api/random":
                 # random trading day inside the data (and inside every loaded compare symbol), at the chosen ET time of day
                 lo, hi = int(d.t[0]) + 15 * 86400, int(d.t[-1]) - 3 * 86400          # room for chart history and for trading forward
@@ -2799,7 +2843,40 @@ const IND_DEFS = {
   bb: {name: 'Bollinger', p: {len: 20, mult: 2}, pane: 0}, rsi: {name: 'RSI', p: {len: 14}, pane: 1}, atr: {name: 'ATR', p: {len: 14}, pane: 1},
   macd: {name: 'MACD', p: {fast: 12, slow: 26, sig: 9}, pane: 1}, levels: {name: 'ICT levels (PDH/PDL, Asia, London, Midnight open)', p: {}, pane: -1},
   sessions: {name: 'Session / killzone shading', p: {}, pane: -1},
+  distvwap: {name: 'Dist VWAP % (price vs VWAP)', p: {len: 0, tf: ''}, pane: 1}, distema: {name: 'Dist EMA % (price vs EMA)', p: {len: 20, tf: ''}, pane: 1},
+  distsma: {name: 'Dist SMA % (price vs SMA)', p: {len: 50, tf: ''}, pane: 1},
 };
+function indSeries(kind, n, b) {                                   // same maths as the server's Go to search
+  const c = b.c, len = +n || 0;
+  if (kind === 'ema') return ema(c, Math.max(len, 1));
+  if (kind === 'sma') return sma(c, Math.max(len, 1));
+  const o = []; let pv = 0, vv = 0, day = null; const tp = [], w = [];
+  for (let i = 0; i < c.length; i++) { tp.push((b.h[i] + b.l[i] + c[i]) / 3); w.push(Math.max(b.h[i] - b.l[i], 1e-9)); }
+  if (len > 0) { let a = 0, z = 0; for (let i = 0; i < c.length; i++) { a += tp[i] * w[i]; z += w[i]; if (i >= len) { a -= tp[i - len] * w[i - len]; z -= w[i - len]; } o.push(i >= len - 1 ? a / z : null); } return o; }
+  for (let i = 0; i < c.length; i++) { const d = Math.floor((b.t[i] + 6 * 3600) / 86400); if (d !== day) { day = d; pv = 0; vv = 0; } pv += tp[i] * w[i]; vv += w[i]; o.push(pv / vv); }
+  return o;
+}
+const distPct = (kind, n, b) => indSeries(kind, n, b).map((v, i) => v ? (b.c[i] / v - 1) * 100 : null);
+function distFrame(c, ind) {                                       // dist% on another timeframe, mapped onto this chart's candles
+  const tf = ind.p.tf, key = LIVE ? `L|${c.sym}|${tf}|${Math.floor(Date.now() / 15000)}` : `R|${c.sym || ''}|${tf}|${T}|${SESS}`;
+  if (!ind.src || ind.src.key !== key) {
+    if (!ind.srcPending) {
+      ind.srcPending = true;
+      const url = LIVE ? `/api/tr/bars?symbol=${encodeURIComponent(c.sym)}&tf=${tf}` : `/api/bars?tf=${tf}&T=${T}&n=1500&sess=${SESS}&sym=${encodeURIComponent(c.sym || '')}`;
+      api(url).then(b => { ind.src = {key, b}; refreshInd(c); }).catch(() => {}).finally(() => { ind.srcPending = false; });
+    }
+    if (!ind.src) return c.bars.t.map(() => null);
+  }
+  const F = ind.src.b, v = distPct(ind.type.slice(4), ind.p.len, F), fs = (TFMIN[tf] || 1) * 60, cs = (TFMIN[c.tf] || 1) * 60, out = [];
+  let j = -1;
+  for (let i = 0; i < c.bars.t.length; i++) {                      // a frame candle counts once it has closed by the end of this candle
+    const end = c.bars.t[i] + cs;
+    while (j + 1 < F.t.length && F.t[j + 1] + fs <= end) j++;
+    const last = i === c.bars.t.length - 1 && F.t.length && F.t.at(-1) < end;   // newest candle: use the frame's forming candle
+    out.push(last ? v.at(-1) : (j >= 0 ? v[j] : null));
+  }
+  return out;
+}
 const ema = (a, n) => { const k = 2 / (n + 1); let o = [], e = null; for (const v of a) { e = e == null ? v : v * k + e * (1 - k); o.push(e); } return o; };
 const sma = (a, n) => { let o = [], s = 0; for (let i = 0; i < a.length; i++) { s += a[i]; if (i >= n) s -= a[i - n]; o.push(i >= n - 1 ? s / n : null); } return o; };
 function calcInd(ind, b) {
@@ -2819,6 +2896,7 @@ function calcInd(ind, b) {
       if (i <= len) { ag += g / len; al += l / len; o.push(i === len ? 100 - 100 / (1 + ag / (al || 1e-9)) : null); } else { ag = (ag * (len - 1) + g) / len; al = (al * (len - 1) + l) / len; o.push(100 - 100 / (1 + ag / (al || 1e-9))); } }
     L(o, col); out.push({type: 'hl', vals: [70, 30]}); }
   if (ind.type === 'atr') { const tr = c.map((x, i) => i ? Math.max(b.h[i] - b.l[i], Math.abs(b.h[i] - c[i - 1]), Math.abs(b.l[i] - c[i - 1])) : b.h[i] - b.l[i]); L(sma(tr, +p.len), col); }
+  if (ind.type.startsWith('dist')) { L(ind._vals || distPct(ind.type.slice(4), p.len, b), col, 2); out.push({type: 'hl', vals: [0]}); }
   if (ind.type === 'macd') { const f = ema(c, +p.fast), s = ema(c, +p.slow), m = f.map((x, i) => x - s[i]), sg = ema(m, +p.sig);
     out.push({type: 'hist', vals: m.map((x, i) => x - sg[i])}); L(m, '#2962ff'); L(sg, '#ff6d00'); }
   return out;
@@ -2970,6 +3048,7 @@ function removeIndicator(c, k) {
 function refreshInd(c) {
   for (const ind of c.inds) {
     if (ind.pane < 0) continue;
+    ind._vals = ind.type.startsWith('dist') && ind.p.tf && ind.p.tf !== c.tf ? distFrame(c, ind) : null;
     const outs = calcInd(ind, c.bars);
     let si = 0;
     for (const o of outs) {
@@ -3994,7 +4073,27 @@ $('#bGoto').onclick = e => {
   const items = [['Next Asian open (20:00 ET)', 'asia'], ['Next London open (03:00 ET)', 'london'], ['Next London killzone (02:00)', 'london_kz'], ['Next NY killzone (07:00)', 'ny_kz'],
     ['Next NY open (09:30 ET)', 'ny'], ['Next Silver Bullet (03:00 / 10:00 / 14:00)', 'sb'], ['Next NY PM (13:30)', 'pm'], ['Next midnight open (00:00)', 'midnight'], ['Next trading day (18:00)', 'day']];
   m.innerHTML = items.map(([t, k]) => `<div data-p="${k}">${t}</div>`).join('') + `<hr><div style="cursor:default;background:none"><input id="gotoDt" type="datetime-local" style="width:100%"><button id="gotoGo" style="margin-top:4px;width:100%">Go to date/time (ET)</button></div>`;
+  const DG = Object.assign({kind: 'vwap', n: 14, tf: '5m', pct: 0.5, cross: true}, ls('distGoto') || {});
+  m.insertAdjacentHTML('beforeend', `<hr><div style="cursor:default;background:none">
+    <div style="font-weight:600;margin-bottom:4px">Distance from indicator</div>
+    <div class="row" style="gap:6px;flex-wrap:wrap"><select id="dgKind" style="width:auto">${[['vwap', 'VWAP'], ['ema', 'EMA'], ['sma', 'SMA']].map(([v, l]) => `<option value="${v}" ${v === DG.kind ? 'selected' : ''}>${l}</option>`).join('')}</select>
+      <label style="width:auto">Parameter</label><input id="dgN" type="number" min="0" step="1" value="${DG.n}" style="width:60px">
+      <label style="width:auto">Frame</label><select id="dgTf" style="width:auto">${Object.keys(TFMIN).map(t => `<option ${t === DG.tf ? 'selected' : ''}>${t}</option>`).join('')}</select></div>
+    <div class="row" style="gap:6px;margin-top:4px"><label style="width:auto">Distance %</label><input id="dgPct" type="number" step="0.1" value="${DG.pct}" style="width:70px">
+      <label style="width:auto"><input id="dgCross" type="checkbox" ${DG.cross ? 'checked' : ''}> new crossing only</label></div>
+    <div style="color:var(--mut);font-size:11px;margin:4px 0;max-width:330px">Finds the next ${'<b>closed</b>'} candle on that frame where (close ÷ indicator) − 1 reaches the distance. Use a negative % for below the indicator. VWAP parameter = number of bars (0 = daily VWAP from 18:00).</div>
+    <button id="dgGo" style="width:100%">Find next</button></div>`);
   document.body.appendChild(m); clampMenu(m);
+  m.querySelector('#dgGo').onclick = async () => {
+    const q = {kind: $('#dgKind').value, n: +$('#dgN').value || 0, tf: $('#dgTf').value, pct: +$('#dgPct').value, cross: $('#dgCross').checked};
+    if (!q.pct) return toast('Enter a distance, e.g. 7 or -7');
+    ls('distGoto', q); closeMenus();
+    try {
+      const r = await api('/api/find_dist', Object.assign({sess: SESS, sym: charts[activeIdx]?.sym || ''}, q), 120000);
+      await move({mode: 'goto', T: r.T});
+      toast(`${q.tf} candle ${fmtT(r.bar).slice(5)}: close ${fp(r.close)} is ${(r.dist * 100).toFixed(2)}% from ${q.kind.toUpperCase()}${q.n ? '(' + q.n + ')' : ''} ${fp(r.ind)}`, 6000);
+    } catch (err) { toast(err.message, 6000); }
+  };
   m.querySelector('#gotoDt').value = fmtT(T).replace(' ', 'T');
   m.onclick = ev => { const p = ev.target.dataset.p; if (p) { closeMenus(); move({mode: 'goto', preset: p}); } };
   m.querySelector('#gotoGo').onclick = () => { const v = m.querySelector('#gotoDt').value; if (!v) return; const t = Date.parse(v + ':00Z') / 1000; closeMenus();
@@ -4003,13 +4102,17 @@ $('#bGoto').onclick = e => {
 $('#bInd').onclick = e => {
   closeMenus(); const c = charts[activeIdx]; const m = document.createElement('div'); m.className = 'menu'; const r = e.target.getBoundingClientRect(); m.style.left = r.left + 'px'; m.style.top = r.bottom + 4 + 'px';
   m.innerHTML = `<div style="cursor:default;background:none;color:var(--mut)">Active chart: ${c.tf} (chart ${c.i + 1})</div>` +
-    c.inds.map((d, k) => `<div data-rm="${k}">✕ ${IND_DEFS[d.type].name} ${Object.values(d.p).join(',')}</div>`).join('') + '<hr>' +
+    c.inds.map((d, k) => `<div data-rm="${k}">✕ ${IND_DEFS[d.type].name} ${Object.values(d.p).filter(v => v !== '').join(',')}</div>`).join('') + '<hr>' +
     Object.entries(IND_DEFS).map(([k, d]) => `<div data-add="${k}">＋ ${d.name}</div>`).join('');
   document.body.appendChild(m); clampMenu(m);
   m.onclick = ev => {
     const a = ev.target.dataset.add, rm = ev.target.dataset.rm;
     if (a) { const def = IND_DEFS[a]; let p = Object.assign({}, def.p);
-      if (Object.keys(p).length) { const s = prompt(`${def.name} parameters (${Object.keys(p).join(', ')})`, Object.values(p).join(',')); if (s === null) return; s.split(',').forEach((v, i) => p[Object.keys(p)[i]] = +v); }
+      if (Object.keys(p).length) {
+        const hint = a.startsWith('dist') ? `\n\nlen = ${a === 'distvwap' ? 'VWAP bars (0 = daily VWAP from 18:00)' : 'period'}; tf = frame, e.g. 5m or 1H (blank = this chart's timeframe).\nShows (close ÷ indicator − 1) in %.` : '';
+        const s = prompt(`${def.name} parameters (${Object.keys(p).join(', ')})${hint}`, Object.values(p).join(',')); if (s === null) return;
+        s.split(',').forEach((v, i) => { const k = Object.keys(p)[i]; if (k) p[k] = typeof def.p[k] === 'string' ? v.trim() : +v; });
+        if (p.tf && !TFMIN[p.tf]) { toast('Unknown timeframe ' + p.tf); return; } }
       addIndicator(c, a, p); }
     if (rm != null) removeIndicator(c, +rm);
     closeMenus();

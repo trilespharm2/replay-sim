@@ -206,3 +206,7 @@ Click **📡 Tradier** in the top bar, then paste your **sandbox** access token 
   - A payoff chart you can hover over.
 - **SmartPricing:** Normal, Fast and Patient walk a limit order from your price toward the natural price (4×10 s, 3×5 s or 5×20 s). Off and Day send one limit price; Market sends a market order.
 - **Chart buttons:** ⟲ resets the chart (auto-scale plus latest bars) and » jumps to the latest bar. Alt+R does the same as ⟲, on both the replay charts and the live chart.
+
+### Distance from an indicator
+- **Go to → Distance from indicator**: pick VWAP / EMA / SMA, a parameter (period; for VWAP the number of bars, 0 = daily VWAP from 18:00), a frame (1m…D) and a distance %. Jumps to just after the next *closed* candle on that frame where `close ÷ indicator − 1` reaches the distance (negative % = below). "New crossing only" skips candles that were already beyond it.
+- **Indicators → Dist VWAP % / Dist EMA % / Dist SMA %**: parameters `len, tf` (e.g. `20,1H`; blank tf = the chart's own timeframe). Plots the % distance as a line on a subchart with a 0 line. Works in replay and Tradier mode.
